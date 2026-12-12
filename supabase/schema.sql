@@ -1,0 +1,61 @@
+-- ============================================================
+-- 3x0 · Contra Squad — Salas por código (Supabase)
+-- Rode este arquivo no SQL Editor do seu projeto Supabase.
+-- ============================================================
+
+create table if not exists public.contra_rooms (
+  id uuid primary key default gen_random_uuid(),
+  code text not null unique,
+  seed bigint not null,
+  mode text not null default 'free',
+  date_key text not null,
+  scenario_id text not null,
+  era_plan jsonb not null,
+  host_token text not null,
+  guest_token text,
+  result jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists contra_rooms_code_idx on public.contra_rooms (code);
+
+create table if not exists public.contra_room_picks (
+  room_id uuid not null references public.contra_rooms(id) on delete cascade,
+  side text not null check (side in ('host', 'guest')),
+  slot integer not null check (slot >= 0 and slot < 5),
+  player_id text not null,
+  created_at timestamptz not null default now(),
+  primary key (room_id, player_id),
+  unique (room_id, side, slot)
+);
+
+create index if not exists contra_room_picks_room_idx on public.contra_room_picks (room_id);
+
+alter table public.contra_rooms enable row level security;
+alter table public.contra_room_picks enable row level security;
+
+-- Jogo casual sem login: a chave anon pode ler/criar/entrar/sair das salas.
+-- Não use este schema para dados sensíveis.
+drop policy if exists "contra_rooms_select" on public.contra_rooms;
+drop policy if exists "contra_rooms_insert" on public.contra_rooms;
+drop policy if exists "contra_rooms_update" on public.contra_rooms;
+drop policy if exists "contra_rooms_delete" on public.contra_rooms;
+create policy "contra_rooms_select" on public.contra_rooms for select to anon using (true);
+create policy "contra_rooms_insert" on public.contra_rooms for insert to anon with check (true);
+create policy "contra_rooms_update" on public.contra_rooms for update to anon using (true) with check (true);
+create policy "contra_rooms_delete" on public.contra_rooms for delete to anon using (true);
+
+drop policy if exists "contra_room_picks_select" on public.contra_room_picks;
+drop policy if exists "contra_room_picks_insert" on public.contra_room_picks;
+drop policy if exists "contra_room_picks_delete" on public.contra_room_picks;
+create policy "contra_room_picks_select" on public.contra_room_picks for select to anon using (true);
+create policy "contra_room_picks_insert" on public.contra_room_picks for insert to anon with check (true);
+create policy "contra_room_picks_delete" on public.contra_room_picks for delete to anon using (true);
+
+grant usage on schema public to anon;
+grant select, insert, update, delete on public.contra_rooms to anon;
+grant select, insert, delete on public.contra_room_picks to anon;
+
+-- Limpeza opcional: salas antigas podem ser apagadas manualmente.
+-- delete from public.contra_rooms where created_at < now() - interval '7 days';

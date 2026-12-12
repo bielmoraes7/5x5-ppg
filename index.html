@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>3x0 · Contra Squad — PPG</title>
+  <meta name="description" content="Role os dados: cada vaga sorteia uma era da PPG. Monte o 5x5 e encare 7 confrontos em melhor de 7 rounds. Feche o 7–0 ou crie uma sala por código e duela squad vs squad com um amigo. Zero desculpas." />
+  <meta name="theme-color" content="#08090B" />
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700;800&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@500;700;800&display=swap" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="bg-grid" aria-hidden="true"></div>
+  <div class="noise" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="#" data-action="home" aria-label="3x0 início">
+      <span class="brand-mark">3<span>×</span>0</span>
+      <span class="brand-sub">contra<br />squad</span>
+    </a>
+    <nav class="nav" aria-label="Navegação principal">
+      <button class="nav-link" data-action="home">Jogar</button>
+      <button class="nav-link" data-action="album">Álbum</button>
+      <button class="nav-link" data-action="how">Como jogar</button>
+    </nav>
+    <div class="topbar-right">
+      <div class="perfect-chip" title="Perfect runs (7–0)">
+        <span class="perfect-chip-star">★</span>
+        <span id="perfect-count">0</span>
+      </div>
+      <button class="icon-btn" data-action="settings" aria-label="Ajustes">⚙</button>
+    </div>
+  </header>
+
+  <main id="app">
+    <section id="screen-home" class="screen" aria-label="Início"></section>
+    <section id="screen-draft" class="screen" aria-label="Montar squad"></section>
+    <section id="screen-vs" class="screen" aria-label="Contra-squad"></section>
+    <section id="screen-match" class="screen" aria-label="Partida"></section>
+    <section id="screen-result" class="screen" aria-label="Resultado"></section>
+    <section id="screen-album" class="screen" aria-label="Álbum"></section>
+    <section id="screen-how" class="screen" aria-label="Como jogar"></section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <div><strong>3x0</strong> · Contra Squad — um projeto da comunidade <span id="footer-community"></span>.</div>
+      <div class="footer-note">Sem login. Tudo salvo no seu navegador. Elenco editável em <code>js/data.js</code>.</div>
+    </div>
+  </footer>
+
+  <div id="roll-overlay" class="roll-overlay" aria-hidden="true">
+    <div class="roll-box">
+      <div class="dice" id="dice" aria-hidden="true">
+        <i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i>
+      </div>
+      <div class="roll-kicker" id="roll-kicker">Sorteando</div>
+      <div class="roll-era" id="roll-era">—</div>
+      <div class="roll-scenario" id="roll-scenario">—</div>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="confetti" class="confetti" aria-hidden="true"></div>
+
+  <script src="js/config.js"></script>
+  <script src="js/data.js"></script>
+  <script src="js/engine.js"></script>
+  <script src="js/rooms.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
