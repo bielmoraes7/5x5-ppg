@@ -128,15 +128,20 @@ var Rooms = (function () {
     }
   }
 
-  function rollFromRoom(room) {
-    const seed = Number(room.seed);
+  function rollFromRoom(room, side = "host") {
+    const own = side === "guest" ? room.guest_roll : room.host_roll;
+    const source = own && typeof own === "object" ? own : null;
+    const seed = Number(source && source.seed != null ? source.seed : room.seed);
     return {
       mode: room.mode === "daily" ? "daily" : "free",
-      date: room.date_key,
+      date: (source && source.date) || room.date_key,
       seed,
       code: (seed >>> 0).toString(16).slice(-4).toUpperCase(),
+      // Cenário único da sala: os dois duelam no mesmo cenário.
       scenarioId: room.scenario_id,
-      eraPlan: Array.isArray(room.era_plan) ? room.era_plan.slice() : []
+      eraPlan: Array.isArray(source && source.eraPlan)
+        ? source.eraPlan.slice()
+        : (Array.isArray(room.era_plan) ? room.era_plan.slice() : [])
     };
   }
 
@@ -157,7 +162,8 @@ var Rooms = (function () {
       date_key: roll.date,
       scenario_id: roll.scenarioId,
       era_plan: roll.eraPlan,
-      host_token: me
+      host_token: me,
+      host_roll: roll
     };
 
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -202,11 +208,13 @@ var Rooms = (function () {
     }
     if (room.guest_token) throw new Error("Essa sala já está cheia.");
 
+    // Cada convidado gera o próprio roll ao entrar.
+    const guestRoll = Engine.createRoll("free");
     const rows = await api(
       `${TABLES.rooms}?id=eq.${encodeURIComponent(room.id)}&guest_token=is.null&select=*`,
       {
         method: "PATCH",
-        body: { guest_token: me },
+        body: { guest_token: me, guest_roll: guestRoll },
         prefer: "return=representation"
       }
     );
@@ -263,7 +271,7 @@ var Rooms = (function () {
       });
     } catch (err) {
       if (err.code === "23505" || err.status === 409) {
-        throw new Error("Esse player já foi escolhido pelo adversário.");
+        throw new Error("Esse player já está no seu squad.");
       }
       throw err;
     }

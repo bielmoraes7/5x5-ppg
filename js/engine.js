@@ -329,14 +329,19 @@ const Engine = (() => {
   function makeStats(players, side) {
     const map = {};
     for (const p of players) {
-      map[p.id] = {
-        id: p.id, nick: p.nick, role: p.role, side,
+      const key = p.uid || p.id;
+      map[key] = {
+        id: key, playerId: p.id, nick: p.nick, role: p.role, side,
         kills: 0, deaths: 0, assists: 0, damage: 0,
         clutches: 0, mvps: 0, rounds: 0, rating: 0
       };
     }
     return map;
   }
+
+  // No duelo da sala os dois squads podem ter o mesmo player. O uid separa
+  // as estatísticas das duas cópias sem mexer no id original do arquivo.
+  const uidOf = (p) => p.uid || p.id;
 
   function simulateRound(myTeam, enemyTeam, scenario, rng, n, stats) {
     const diff = myTeam.power - enemyTeam.power;
@@ -400,17 +405,17 @@ const Engine = (() => {
       }
       const utility = pick(rng, UTILITIES);
 
-      const killerStats = stats[killer.id];
-      const victimStats = stats[victim.id];
+      const killerStats = stats[uidOf(killer)];
+      const victimStats = stats[uidOf(victim)];
       killerStats.kills += 1;
       victimStats.deaths += 1;
       killerStats.damage += 100 + Math.floor(rng() * 30);
 
-      roundKills[killer.id] = (roundKills[killer.id] || 0) + 1;
+      roundKills[uidOf(killer)] = (roundKills[uidOf(killer)] || 0) + 1;
 
       if (rng() < 0.38) {
-        const mates = (isLoserDeath ? winTeam.players : loseTeam.players).filter((t) => t.id !== killer.id);
-        if (mates.length) stats[pick(rng, mates).id].assists += 1;
+        const mates = (isLoserDeath ? winTeam.players : loseTeam.players).filter((t) => uidOf(t) !== uidOf(killer));
+        if (mates.length) stats[uidOf(pick(rng, mates))].assists += 1;
       }
 
       let kind = "pick";
@@ -420,11 +425,11 @@ const Engine = (() => {
 
       events.push({
         kind,
-        killerId: killer.id,
+        killerId: uidOf(killer),
         killerNick: killer.nick,
         killerRole: killer.role,
         killerSide,
-        victimId: victim.id,
+        victimId: uidOf(victim),
         victimNick: victim.nick,
         victimSide,
         weapon,
@@ -443,8 +448,8 @@ const Engine = (() => {
     let mvpId = null;
     let mvpKills = -1;
     for (const pl of winTeam.players) {
-      const k = winKillMap[pl.id] || 0;
-      if (k > mvpKills) { mvpKills = k; mvpId = pl.id; }
+      const k = winKillMap[uidOf(pl)] || 0;
+      if (k > mvpKills) { mvpKills = k; mvpId = uidOf(pl); }
     }
 
     const aceId = Object.keys(winKillMap).find((id) => winKillMap[id] === squadSize) || null;
@@ -464,13 +469,13 @@ const Engine = (() => {
 
     if (aceId) stats[aceId].mvps += 1;
     else if (mvpId) stats[mvpId].mvps += 1;
-    if (clutch) stats[clutch.id].clutches += 1;
+    if (clutch) stats[uidOf(clutch)].clutches += 1;
 
-    for (const pl of winTeam.players) stats[pl.id].rounds += 1;
-    for (const pl of loseTeam.players) stats[pl.id].rounds += 1;
+    for (const pl of winTeam.players) stats[uidOf(pl)].rounds += 1;
+    for (const pl of loseTeam.players) stats[uidOf(pl)].rounds += 1;
 
-    const mvpPlayer = winTeam.players.find((pl) => pl.id === mvpId) || winTeam.players[0];
-    const acePlayer = aceId ? winTeam.players.find((pl) => pl.id === aceId) : null;
+    const mvpPlayer = winTeam.players.find((pl) => uidOf(pl) === mvpId) || winTeam.players[0];
+    const acePlayer = aceId ? winTeam.players.find((pl) => uidOf(pl) === aceId) : null;
 
     return {
       n,
@@ -479,9 +484,9 @@ const Engine = (() => {
       enemyWins: myWins ? 0 : 1,
       loseKills,
       events,
-      mvp: { id: mvpPlayer.id, nick: mvpPlayer.nick, side: winSide, kills: mvpKills },
-      ace: acePlayer ? { id: acePlayer.id, nick: acePlayer.nick } : null,
-      clutch: clutch ? { id: clutch.id, nick: clutch.nick, n: loseKills } : null,
+      mvp: { id: uidOf(mvpPlayer), nick: mvpPlayer.nick, side: winSide, kills: mvpKills },
+      ace: acePlayer ? { id: uidOf(acePlayer), nick: acePlayer.nick } : null,
+      clutch: clutch ? { id: uidOf(clutch), nick: clutch.nick, n: loseKills } : null,
       note: acePlayer
         ? `ACE de ${acePlayer.nick}`
         : clutch
@@ -578,9 +583,9 @@ const Engine = (() => {
   function duelCore(myTeam, enemyTeam, scenario, roll, seed) {
     const rng = mulberry32(seed);
     const stats = {};
-    for (const pl of myTeam.players) stats[pl.id] = makeStats([pl], "my")[pl.id];
+    for (const pl of myTeam.players) stats[uidOf(pl)] = makeStats([pl], "my")[uidOf(pl)];
     for (const pl of enemyTeam.players) {
-      if (!stats[pl.id]) stats[pl.id] = makeStats([pl], "enemy")[pl.id];
+      if (!stats[uidOf(pl)]) stats[uidOf(pl)] = makeStats([pl], "enemy")[uidOf(pl)];
     }
 
     const rounds = [];
@@ -659,22 +664,35 @@ const Engine = (() => {
     const myKey = keyOf(myTeam);
     const enemyKey = keyOf(enemyTeam);
     const swapped = myKey > enemyKey;
-    const first = sortPlayers(swapped ? enemyTeam : myTeam);
-    const second = sortPlayers(swapped ? myTeam : enemyTeam);
+
+    // Sala com roll independente pode ter o mesmo player nos dois squads.
+    const myIds = new Set(myTeam.players.map((p) => p.id));
+    const overlap = enemyTeam.players.some((p) => myIds.has(p.id));
+    const tag = (team, prefix) => (overlap
+      ? {
+        ...team,
+        players: team.players.map((p) => ({ ...p, uid: `${prefix}:${p.id}` }))
+      }
+      : team);
+    const taggedMy = tag(myTeam, "my");
+    const taggedEnemy = tag(enemyTeam, "enemy");
+
+    const first = sortPlayers(swapped ? taggedEnemy : taggedMy);
+    const second = sortPlayers(swapped ? taggedMy : taggedEnemy);
     const seed = hash(`${roll.seed}|duel|${[myKey, enemyKey].sort().join("|")}|${roll.scenarioId}`);
     const result = duelCore(first, second, scenario, roll, seed);
 
     if (!swapped) {
-      result.myTeam = myTeam;
-      result.enemyTeam = enemyTeam;
-      result.rounds.forEach((round) => { round.enemyTeam = enemyTeam; });
+      result.myTeam = taggedMy;
+      result.enemyTeam = taggedEnemy;
+      result.rounds.forEach((round) => { round.enemyTeam = taggedEnemy; });
       return result;
     }
 
     const flipped = flipDuel(result);
-    flipped.myTeam = myTeam;
-    flipped.enemyTeam = enemyTeam;
-    flipped.rounds.forEach((round) => { round.enemyTeam = enemyTeam; });
+    flipped.myTeam = taggedMy;
+    flipped.enemyTeam = taggedEnemy;
+    flipped.rounds.forEach((round) => { round.enemyTeam = taggedEnemy; });
     return flipped;
   }
 

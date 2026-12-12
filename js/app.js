@@ -303,6 +303,18 @@ function roomEnemyTeam() {
   return team;
 }
 
+// O duelo da sala é ancorado no seed/cenário da sala, não no roll individual,
+// para host e guest chegarem exatamente ao mesmo resultado espelhado.
+function roomDuelRoll() {
+  const session = state.onlineRoom;
+  if (!session) return state.roll;
+  return {
+    ...state.roll,
+    seed: Number(session.room.seed),
+    scenarioId: session.room.scenario_id
+  };
+}
+
 function duelEnemyTeam() {
   return state.onlineRoom ? roomEnemyTeam() : challengeTeam();
 }
@@ -386,7 +398,7 @@ async function enterRoom(room) {
   state.challenge = null;
   state.roomSignature = "";
   state.roomBusy = false;
-  state.roll = Rooms.rollFromRoom(room);
+  state.roll = Rooms.rollFromRoom(room, side);
   state.slots = state.roll.eraPlan.slice();
   state.picked = Array(SQUAD_SIZE).fill(null);
   state.activeSlot = 0;
@@ -731,7 +743,7 @@ function renderHome() {
             <span class="mode-badge">PvP</span>
           </div>
           <h3>Salas por código</h3>
-          <p>Crie uma sala, mande o código e draftem ao vivo. Os dois jogam o mesmo roll, sem repetir players, e o duelo é squad vs squad em melhor de 7 rounds.</p>
+          <p>Crie uma sala, mande o código e draftem ao vivo. Cada jogador recebe um roll aleatório, e o duelo é squad vs squad em melhor de 7 rounds.</p>
           <div class="mode-meta">
             <button class="mode-link" data-action="pvp-help">Sem cadastro · como funciona</button>
             ${savedRoom ? `<button class="mode-link" data-action="room-resume">↻ Continuar sala ${esc(savedRoom)}</button>` : ""}
@@ -896,7 +908,7 @@ function renderDraft() {
     : [];
   const enemyTeam = isRoom ? roomEnemyTeam() : challengeTeam();
   const enemyTaken = new Set(isRoom
-    ? roomOpponentPicks.map((pick) => pick.player_id)
+    ? []
     : enemyTeam ? enemyTeam.players.map((p) => p.id) : []);
   const roomReady = isRoom && full && roomOpponentPicks.length === SQUAD_SIZE;
   const roomLocked = roomReady;
@@ -971,7 +983,7 @@ function renderDraft() {
           <span class="eyebrow"><span class="dot"></span>${isRoom ? `Sala ${esc(roomCode)} · ${roomSide === "host" ? "você criou" : "você entrou pelo código"}` : isChallenge ? "Desafio PvP · squad vs squad" : isDaily ? "Desafio diário · " + Engine.formatDate(state.roll.date) : "Modo livre · roll #" + state.roll.code}</span>
           <h2>Monte o 5x5</h2>
           <p>${isRoom
-            ? `Mesmo roll, mesmas eras por vaga. Os dois squads draftam ao vivo e não podem repetir players. Quando ambos fecharem, o duelo é melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
+            ? `Cada jogador recebe um roll aleatório, com as próprias eras por vaga. Os dois draftam ao vivo e, quando ambos fecharem, o duelo é melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
             : isChallenge
               ? `Mesmo roll, mesmas eras por vaga. Monte seu squad e encare o squad desafiante em melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
               : "O sorteio é vaga por vaga. Role a era da vaga ativa e escolha um player dela — depois vá para a próxima vaga."}</p>
@@ -999,7 +1011,7 @@ function renderDraft() {
           <div class="room-status-box">
             <span class="rb-kicker">${roomWaiting ? "Aguardando" : roomReady ? "Duelo liberado" : "Draft ao vivo"}</span>
             <b>${roomWaiting ? "Manda o código pro adversário" : roomReady ? "Os dois squads estão prontos" : `Adversário ${roomOpponentCount}/${SQUAD_SIZE}`}</b>
-            <small>${roomWaiting ? "Ele entra pelo código e cai neste mesmo roll." : roomReady ? "Qualquer um dos dois pode iniciar o duelo." : "Vocês não podem repetir os mesmos players."}</small>
+            <small>${roomWaiting ? "Ele entra pelo código e recebe um roll aleatório." : roomReady ? "Qualquer um dos dois pode iniciar o duelo." : "Cada um tem o próprio roll; pode repetir players do outro squad."}</small>
           </div>
         </div>` : isChallenge ? `
         <div class="challenge-banner">
@@ -1230,7 +1242,7 @@ function renderDuelVs() {
         <span class="eyebrow"><span class="dot" style="background:var(--pink);box-shadow:0 0 12px var(--pink)"></span>${isRoom ? `Sala ${esc(room.code)} · ` : ""}Duelo PvP · melhor de ${ROUNDS_PER_CONFRONTATION}</span>
         <h2>Squad vs squad.</h2>
         <p>${isRoom
-          ? "Mesmo roll, mesmo cenário, mesmas eras por vaga. Os dois squads foram draftados ao vivo. Quem chegar a " + ROUNDS_TO_WIN + " rounds leva."
+          ? "Cada jogador draftou o próprio roll aleatório, no mesmo cenário. Quem chegar a " + ROUNDS_TO_WIN + " rounds leva."
           : "Mesmo roll, mesmo cenário. Quem chegar a " + ROUNDS_TO_WIN + " rounds leva. O squad desafiante já está escalado."}</p>
       </div>
 
@@ -1271,7 +1283,7 @@ function renderDuelVs() {
 
 function livePlayersHTML(players, side) {
   return players.map((p) => `
-    <div class="live-player" data-live-pid="${esc(p.id)}">
+    <div class="live-player" data-live-pid="${esc(p.uid || p.id)}">
       <span class="mini-av" style="--hue:${side === "my" ? hueOf(p.id) : 345}">${esc(initialsOf(p.nick))}</span>
       <div class="lp-main">
         <div class="lp-top"><b>${esc(p.nick)}</b><span data-kills>0</span></div>
@@ -1630,7 +1642,7 @@ function startMatch() {
   if (picked.length !== SQUAD_SIZE) return;
   const myTeam = Engine.buildTeam(picked, scenario);
   state.match = duelTeam
-    ? Engine.simulateDuel(myTeam, duelTeam, scenario, state.roll)
+    ? Engine.simulateDuel(myTeam, duelTeam, scenario, roomDuelRoll())
     : Engine.simulateMatch(myTeam, state.enemyTeams, scenario, state.roll);
   state.finished = false;
   renderMatch();
@@ -1721,11 +1733,11 @@ function finishMatch() {
 
 function findMatchPlayer(id) {
   if (!state.match) return null;
-  const mine = state.match.myTeam.players.find((p) => p.id === id);
+  const mine = state.match.myTeam.players.find((p) => p.uid === id || p.id === id);
   if (mine) return mine;
   const teams = state.match.enemyTeams || (state.match.enemyTeam ? [state.match.enemyTeam] : []);
   for (const team of teams) {
-    const found = team.players.find((p) => p.id === id);
+    const found = team.players.find((p) => p.uid === id || p.id === id);
     if (found) return found;
   }
   return null;
@@ -2256,8 +2268,8 @@ function renderHow() {
 
         <article class="how-card">
           <h3>Salas PvP por código</h3>
-          <p>Crie a sala antes do draft e mande o código. O amigo entra e os dois recebem o mesmo roll, com as mesmas eras por vaga.</p>
-          <p style="margin-top:8px">O draft é sincronizado ao vivo: ninguém pode repetir um player já escolhido pelo adversário. Quando os dois 5x5 fecham, o duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds: quem chegar a ${ROUNDS_TO_WIN} leva.</p>
+          <p>Crie a sala antes do draft e mande o código. Cada jogador recebe um roll aleatório, com as próprias eras por vaga.</p>
+          <p style="margin-top:8px">O draft é sincronizado ao vivo. Os squads podem até repetir players entre si. Quando os dois 5x5 fecham, o duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds: quem chegar a ${ROUNDS_TO_WIN} leva.</p>
           <p style="margin-top:8px">As salas usam um projeto Supabase gratuito. Sem configurar, o jogo solo e o desafio por link seguem normais.</p>
         </article>
       </div>
@@ -2266,7 +2278,7 @@ function renderHow() {
         <h3>Perguntas rápidas</h3>
         <div class="faq">
           <details><summary>Como conta o placar?</summary><p>São 7 confrontos em melhor de 7 rounds. O placar grande conta confrontos vencidos; cada round aparece no feed e no resultado. Perfect é vencer os 7 confrontos.</p></details>
-          <details><summary>Como funcionam as salas por código?</summary><p>Quem cria a sala manda o código de 6 caracteres. O outro entra e cai no mesmo roll, com as mesmas eras por vaga. Os dois draftam ao vivo sem repetir players e o duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. As salas usam um projeto Supabase gratuito configurado em <code>js/config.js</code>.</p></details>
+          <details><summary>Como funcionam as salas por código?</summary><p>Quem cria a sala manda o código de 6 caracteres. Cada jogador recebe um roll aleatório, com as próprias eras por vaga, e drafta ao vivo no mesmo cenário. O duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. As salas usam um projeto Supabase gratuito configurado em <code>js/config.js</code>.</p></details>
           <details><summary>Como funciona o PvP por link?</summary><p>Quem cria o desafio monta o squad e gera um link com o roll + o squad dele. Quem recebe abre o link, joga o mesmo sorteio e duela em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. O resultado fica no navegador de cada um.</p></details>
           <details><summary>Preciso criar conta?</summary><p>Não. O progresso fica no localStorage do seu navegador. Trocou de navegador ou limpou cache, começa do zero.</p></details>
           <details><summary>Posso usar players de outra era?</summary><p>Não. Cada vaga sorteia uma era e só mostra o arquivo dela. A graça é montar com quem realmente estava lá.</p></details>
@@ -2393,10 +2405,6 @@ async function pickForActive(playerId) {
   if (session) {
     if (roomBothFull()) {
       toast("Os dois squads estão completos. Volte ao duelo.");
-      return;
-    }
-    if (session.picks.some((pick) => pick.side !== session.side && pick.player_id === playerId)) {
-      toast(`${player.nick} já foi escolhido pelo adversário. Escolha outro.`);
       return;
     }
   } else if (state.challenge && state.challenge.enemyTeam.players.some((p) => p.id === playerId)) {
@@ -2610,8 +2618,8 @@ document.addEventListener("click", (event) => {
         <p class="modal-sub">Squad vs squad, melhor de ${ROUNDS_PER_CONFRONTATION} rounds, direto no navegador. Sem cadastro.</p>
         <ol class="challenge-steps">
           <li><b>Crie a sala</b> antes do draft e mande o código de 6 caracteres pro amigo.</li>
-          <li>Ele entra em <b>Entrar com código</b> e cai no mesmo roll, com as mesmas eras por vaga.</li>
-          <li>Os dois draftam ao vivo. Ninguém pode repetir um player que o adversário já escolheu.</li>
+          <li>Ele entra em <b>Entrar com código</b> e recebe o próprio roll aleatório, com as eras dele por vaga.</li>
+          <li>Os dois draftam ao vivo, cada um com as próprias eras. Pode repetir players entre os squads.</li>
           <li>Quando os dois squads fecham, qualquer um inicia o duelo. Quem chegar a ${ROUNDS_TO_WIN} rounds leva.</li>
         </ol>
         <p class="modal-sub">As salas usam um projeto Supabase gratuito configurado em <b>js/config.js</b>. O jogo solo e o desafio por link continuam funcionando sem ele.</p>

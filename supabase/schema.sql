@@ -13,10 +13,16 @@ create table if not exists public.contra_rooms (
   era_plan jsonb not null,
   host_token text not null,
   guest_token text,
+  host_roll jsonb,
+  guest_roll jsonb,
   result jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
+
+-- Cada jogador recebe o próprio roll de eras por vaga. O cenário é o da sala.
+alter table public.contra_rooms add column if not exists host_roll jsonb;
+alter table public.contra_rooms add column if not exists guest_roll jsonb;
 
 create index if not exists contra_rooms_code_idx on public.contra_rooms (code);
 
@@ -26,9 +32,29 @@ create table if not exists public.contra_room_picks (
   slot integer not null check (slot >= 0 and slot < 5),
   player_id text not null,
   created_at timestamptz not null default now(),
-  primary key (room_id, player_id),
+  primary key (room_id, side, player_id),
   unique (room_id, side, slot)
 );
+
+-- Migração: salas antigas bloqueavam o mesmo player nos dois lados.
+do $$
+begin
+  if exists (
+    select 1 from pg_constraint c
+    where c.conrelid = 'public.contra_room_picks'::regclass
+      and c.contype = 'p'
+      and pg_get_constraintdef(c.oid) = 'PRIMARY KEY (room_id, player_id)'
+  ) then
+    alter table public.contra_room_picks drop constraint contra_room_picks_pkey;
+  end if;
+  if not exists (
+    select 1 from pg_constraint c
+    where c.conrelid = 'public.contra_room_picks'::regclass
+      and c.contype = 'p'
+  ) then
+    alter table public.contra_room_picks add primary key (room_id, side, player_id);
+  end if;
+end $$;
 
 create index if not exists contra_room_picks_room_idx on public.contra_room_picks (room_id);
 

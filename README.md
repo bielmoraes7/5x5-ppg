@@ -4,7 +4,7 @@ Jogo de draft 5x5 inspirado no 7a0, feito para a história da **PPG**.
 Role os dados: o sorteio é **vaga por vaga** — cada uma das **5 vagas revela a própria era** e você escolhe um player dela.
 O gauntlet também é sorteado (era + player em cada vaga): são **7 confrontos**, cada um contra um squad diferente e em **melhor de 7 rounds**.
 Vencer os 7 confrontos é **perfect (7–0)** e deixa os stickers dourados no álbum.
-Também dá para criar uma **sala por código**: squad vs squad em melhor de 7 rounds, com os dois draftando ao vivo no mesmo roll. O jogo solo e o desafio por link continuam funcionando sem servidor.
+Também dá para criar uma **sala por código**: cada jogador recebe um roll aleatório próprio e o duelo é squad vs squad em melhor de 7 rounds. O jogo solo e o desafio por link continuam funcionando sem servidor.
 
 O arquivo já vem com as cinco eras da PPG: **REAL PPG**, **PPG CLEAN**, **PPG PRIME**,
 **PPG É OQ TA TENDO...** e **PPG FUDEU** — 52 players no total.
@@ -148,10 +148,10 @@ O **desafio diário** usa uma seed baseada na data: todo mundo recebe o mesmo so
 
 O PvP principal é **squad vs squad direto**, em melhor de 7 rounds, sem os 7 confrontos do gauntlet. A sala é criada **antes do draft**:
 
-1. Clique em **Criar sala**. O jogo gera um código de 6 caracteres e um roll compartilhado.
-2. Mande o código. O amigo entra em **Entrar com código** e cai no mesmo draft, com as mesmas eras por vaga.
-3. Os dois draftam ao vivo. A sala não deixa ninguém repetir um player que o adversário já escolheu.
-4. Quando os dois 5x5 fecham, qualquer um inicia o duelo. Quem chegar a 4 rounds vence.
+1. Clique em **Criar sala**. O jogo gera um código de 6 caracteres e o seu roll.
+2. Mande o código. O amigo entra em **Entrar com código** e recebe o próprio roll aleatório.
+3. Os dois draftam ao vivo, cada um com as próprias eras por vaga. Os squads podem repetir players entre si.
+4. O cenário é único da sala: os dois duelam nas mesmas condições. Quando os dois 5x5 fecham, qualquer um inicia o duelo. Quem chegar a 4 rounds vence.
 5. No fim, dá para voltar à sala e jogar de novo com os mesmos squads.
 
 Sem o Supabase configurado, os botões de sala mostram o passo a passo. O **desafio por link** antigo continua disponível para partidas assíncronas:
