@@ -663,7 +663,11 @@ const Engine = (() => {
     const keyOf = (team) => team.players.map((p) => p.id).sort().join(",");
     const myKey = keyOf(myTeam);
     const enemyKey = keyOf(enemyTeam);
-    const swapped = myKey > enemyKey;
+    const tieSide = roll && roll.duelSide != null ? Number(roll.duelSide) : 0;
+    // Squads com os mesmos players têm a mesma chave. Nesse caso o desempate
+    // vem do lado estável da sala (host/guest ou assento), para os dois
+    // navegadores continuarem espelhados.
+    const swapped = myKey === enemyKey ? tieSide !== 0 : myKey > enemyKey;
 
     // Sala com roll independente pode ter o mesmo player nos dois squads.
     const myIds = new Set(myTeam.players.map((p) => p.id));

@@ -24,7 +24,11 @@ const state = {
   onlineRoom: null,
   roomBusy: false,
   roomTimer: null,
-  roomSignature: ""
+  roomSignature: "",
+  matchContext: null,
+  pendingCupMatchId: null,
+  cupMatchId: null,
+  roomResultPosted: false
 };
 
 /* ---------------- persistência ---------------- */
@@ -279,20 +283,119 @@ function roomSession() {
   return state.onlineRoom;
 }
 
+function roomFormat(format) {
+  const session = state.onlineRoom;
+  if (!session) return null;
+  if (session.kind === "duel") return "duel";
+  return session.format || Rooms.formatOf(session.room);
+}
+
+function roomFormatLabel(format) {
+  if (format === "race") return "Corrida no gauntlet";
+  if (format === "cup") return "Torneio mata-mata";
+  return "Duelo 1v1";
+}
+
+function isMultiRoom() {
+  return Boolean(state.onlineRoom && state.onlineRoom.kind === "multi");
+}
+
+function roomMembers() {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi") return [];
+  return (session.members || []).slice().sort((a, b) => a.seat - b.seat);
+}
+
+function myRoomMember() {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi") return null;
+  return session.member || null;
+}
+
+function myRoomSeat() {
+  const member = myRoomMember();
+  return member ? Number(member.seat) : -1;
+}
+
+function roomMemberBySeat(seat) {
+  return roomMembers().find((member) => Number(member.seat) === Number(seat)) || null;
+}
+
+function memberPicks(member) {
+  return Rooms.normalizePicks(member && member.picks);
+}
+
+function memberPicksFull(member) {
+  return memberPicks(member).filter(Boolean).length === SQUAD_SIZE;
+}
+
+function roomReadyMembers() {
+  return roomMembers().filter(memberPicksFull);
+}
+
+function roomAllReady() {
+  const members = roomMembers();
+  return members.length > 0 && members.every(memberPicksFull);
+}
+
+function roomIsHost() {
+  return isMultiRoom() && myRoomSeat() === 0;
+}
+
+function isCupAndRoomStarted() {
+  const session = state.onlineRoom;
+  return Boolean(session && session.kind === "multi" && session.format === "cup"
+    && session.room && (session.room.status === "running" || session.room.bracket));
+}
+
+function roomCupMatch() {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || session.format !== "cup") return null;
+  const bracket = session.room && session.room.bracket;
+  if (!bracket) return null;
+  const found = Bracket.myMatch(bracket, myRoomSeat());
+  const match = found ? found.match : null;
+  if (!match || match.winner != null || match.a == null || match.b == null) return null;
+  return match;
+}
+
+function roomRaceEnemies() {
+  if (!state.roll) return [];
+  const roomRoll = roomDuelRoll();
+  return Engine.buildEnemies(roomRoll, [], CONFRONTATIONS);
+}
+
+function roomCupOpponent(match) {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || !match || !state.roll) return null;
+  const mySeat = myRoomSeat();
+  const opponentSeat = match.a === mySeat ? match.b : match.a;
+  const member = roomMemberBySeat(opponentSeat);
+  if (!member) return null;
+  const players = memberPicks(member).map((id) => Engine.getPlayer(id)).filter(Boolean);
+  if (players.length !== SQUAD_SIZE) return null;
+  const scenario = Engine.getScenario(state.roll.scenarioId);
+  const team = Engine.buildTeam(players, scenario);
+  team.name = member.nickname || "Adversário";
+  team.memberSeat = member.seat;
+  return team;
+}
+
 function roomOpponentPicks() {
   const session = state.onlineRoom;
-  if (!session) return [];
+  if (!session || session.kind !== "duel") return [];
   return session.picks.filter((pick) => pick.side !== session.side);
 }
 
 function roomBothFull() {
   return Boolean(state.onlineRoom)
+    && state.onlineRoom.kind === "duel"
     && filledCount() === SQUAD_SIZE
     && roomOpponentPicks().length === SQUAD_SIZE;
 }
 
 function roomEnemyTeam() {
-  if (!state.onlineRoom || !state.roll) return null;
+  if (!state.onlineRoom || state.onlineRoom.kind !== "duel" || !state.roll) return null;
   const picks = roomOpponentPicks().slice().sort((a, b) => a.slot - b.slot);
   if (picks.length !== SQUAD_SIZE) return null;
   const players = picks.map((pick) => Engine.getPlayer(pick.player_id)).filter(Boolean);
@@ -305,13 +408,14 @@ function roomEnemyTeam() {
 
 // O duelo da sala é ancorado no seed/cenário da sala, não no roll individual,
 // para host e guest chegarem exatamente ao mesmo resultado espelhado.
-function roomDuelRoll() {
+function roomDuelRoll(duelSide) {
   const session = state.onlineRoom;
   if (!session) return state.roll;
   return {
     ...state.roll,
     seed: Number(session.room.seed),
-    scenarioId: session.room.scenario_id
+    scenarioId: session.room.scenario_id,
+    duelSide: duelSide == null ? 0 : duelSide
   };
 }
 
@@ -336,6 +440,7 @@ function startRoomPolling() {
 async function syncRoomState(options = {}) {
   const session = state.onlineRoom;
   if (!session || !window.Rooms) return;
+  if (session.kind === "multi") return syncMultiRoom(session, options);
   if (session.syncing) return;
   session.syncing = true;
   const force = Boolean(options.force);
@@ -390,11 +495,123 @@ async function syncRoomState(options = {}) {
   }
 }
 
-async function enterRoom(room) {
+function multiRoomSignature(room, members) {
+  const bracket = room && room.bracket;
+  const bracketKey = bracket && Array.isArray(bracket.rounds)
+    ? `${bracket.createdAt || 0}:${bracket.updatedAt || 0}:${bracket.champion}:${bracket.rounds.map((round) => round.matches.map((match) => `${match.a ?? "-"}:${match.b ?? "-"}:${match.winner ?? "-"}:${match.score || "-"}`).join(",")).join("|")}`
+    : "";
+  return [
+    room ? (room.status || "open") : "",
+    bracketKey,
+    members.map((member) => [
+      member.seat,
+      member.nickname,
+      memberPicks(member).join(","),
+      member.result ? `${member.result.wins}:${member.result.roundsWon}:${member.result.perfect ? 1 : 0}` : ""
+    ].join(":")).join("|")
+  ].join("#");
+}
+
+async function syncMultiRoom(session, options = {}) {
+  if (!session || session.syncing) return;
+  session.syncing = true;
+  const force = Boolean(options.force);
+  try {
+    const room = await Rooms.fetchRoom(session.room.code);
+    if (state.onlineRoom !== session) return;
+    if (!room) {
+      leaveRoom({ goHome: true });
+      toast("A sala foi encerrada.");
+      return;
+    }
+    const members = await Rooms.fetchMembers(room.id);
+    if (state.onlineRoom !== session) return;
+    const member = Rooms.memberOf(members, session.member.token);
+    if (!member) {
+      leaveRoom({ goHome: true });
+      toast("Você não está mais nesta sala.");
+      return;
+    }
+
+    session.room = room;
+    session.members = members;
+    session.member = member;
+    session.format = Rooms.formatOf(room);
+    session.syncError = false;
+
+    if (!state.roomBusy) {
+      const next = memberPicks(member);
+      if (JSON.stringify(next) !== JSON.stringify(state.picked)) state.picked = next;
+    }
+
+    const signature = multiRoomSignature(room, members);
+    if (force || signature !== state.roomSignature) {
+      state.roomSignature = signature;
+      if (options.render !== false && !state.running) {
+        if (state.screen === "room") renderRoom();
+        else if (state.screen === "draft") renderDraft();
+      }
+    }
+  } catch (err) {
+    if (state.onlineRoom !== session) return;
+    const now = Date.now();
+    if (!session.lastErrorAt || now - session.lastErrorAt > 8000) {
+      session.lastErrorAt = now;
+      toast(err.message || "Não consegui sincronizar a sala.");
+    }
+  } finally {
+    session.syncing = false;
+  }
+}
+
+async function enterMultiRoom(room, member) {
+  const members = await Rooms.fetchMembers(room.id);
+  const mine = member || Rooms.memberOf(members);
+  if (!mine) throw new Error("Você não está nessa sala.");
+  stopRoomPolling();
+  state.onlineRoom = {
+    kind: "multi",
+    format: Rooms.formatOf(room),
+    room,
+    member: mine,
+    members,
+    lastErrorAt: 0
+  };
+  state.challenge = null;
+  state.roomSignature = "";
+  state.roomBusy = false;
+  state.roll = Rooms.rollFromMember(mine, room);
+  state.slots = state.roll.eraPlan.slice();
+  state.picked = memberPicks(mine);
+  state.activeSlot = 0;
+  state.enemyTeams = [];
+  state.match = null;
+  state.matchContext = null;
+  state.pendingCupMatchId = null;
+  state.cupMatchId = null;
+  state.roomResultPosted = false;
+  state.finished = false;
+  state.running = false;
+  state.newUnlocks = [];
+  state.albumFilter = "all";
+  clearChallengeParam();
+  await syncRoomState({ render: false, force: true });
+  renderRoom();
+  showScreen("room");
+  startRoomPolling();
+}
+
+async function enterRoom(payload) {
+  const room = payload && payload.room ? payload.room : payload;
+  if (!room) throw new Error("Sala inválida.");
+  if (Rooms.formatOf(room) !== "duel") {
+    await enterMultiRoom(room, payload && payload.member ? payload.member : null);
+    return;
+  }
   const side = Rooms.sideOf(room);
   if (!side) throw new Error("Essa sala é de outra pessoa.");
   stopRoomPolling();
-  state.onlineRoom = { room, side, picks: [], lastErrorAt: 0 };
+  state.onlineRoom = { kind: "duel", format: "duel", room, side, picks: [], members: [], member: null, lastErrorAt: 0 };
   state.challenge = null;
   state.roomSignature = "";
   state.roomBusy = false;
@@ -404,6 +621,10 @@ async function enterRoom(room) {
   state.activeSlot = 0;
   state.enemyTeams = [];
   state.match = null;
+  state.matchContext = "room-duel";
+  state.pendingCupMatchId = null;
+  state.cupMatchId = null;
+  state.roomResultPosted = false;
   state.finished = false;
   state.running = false;
   state.newUnlocks = [];
@@ -421,6 +642,10 @@ function leaveRoom(options = {}) {
   state.onlineRoom = null;
   state.roomSignature = "";
   state.roomBusy = false;
+  state.matchContext = null;
+  state.pendingCupMatchId = null;
+  state.cupMatchId = null;
+  state.roomResultPosted = false;
   if (options.goHome) {
     state.challenge = null;
     state.match = null;
@@ -431,7 +656,7 @@ function leaveRoom(options = {}) {
   }
 }
 
-async function createRoomFlow() {
+async function createRoomFlow(options = {}) {
   if (!window.Rooms || !Rooms.configured()) {
     openRoomSetupModal();
     return;
@@ -439,30 +664,110 @@ async function createRoomFlow() {
   if (state.onlineRoom) leaveRoom();
   try {
     toast("Criando sala...");
-    const room = await Rooms.createRoom();
-    await enterRoom(room);
-    toast(`Sala ${room.code} criada. Mande o código pro adversário.`);
+    const result = await Rooms.createRoom(options);
+    await enterRoom(result);
+    const room = result.room || result;
+    const format = Rooms.formatOf(room);
+    const suffix = format === "duel" ? "Mande o código pro adversário." : "Mande o código pra galera entrar.";
+    toast(`Sala ${room.code} criada. ${suffix}`);
     sfx("click");
   } catch (err) {
     toast(err.message || "Não consegui criar a sala.");
   }
 }
 
-async function joinRoomFlow(code) {
+async function joinRoomFlow(code, nicknameValue) {
   if (!window.Rooms || !Rooms.configured()) {
     openRoomSetupModal();
     return;
   }
   try {
     toast("Entrando na sala...");
-    const joined = await Rooms.joinRoom(code);
-    await enterRoom(joined.room);
+    const joined = await Rooms.joinRoom(code, nicknameValue);
+    await enterRoom(joined);
     toast(`Você entrou na sala ${joined.room.code}.`);
     sfx("click");
   } catch (err) {
     if (window.Rooms && /não encontrada/i.test(err.message || "")) Rooms.rememberCode("");
     toast(err.message || "Não consegui entrar na sala.");
   }
+}
+
+function formatOptionHTML(id, icon, title, description, selected) {
+  return `
+    <button type="button" class="format-option${selected ? " selected" : ""}" data-action="room-format"
+      data-format="${id}" role="radio" aria-checked="${selected}">
+      <span class="fo-icon">${icon}</span>
+      <span class="fo-main"><b>${title}</b><small>${description}</small></span>
+    </button>`;
+}
+
+function maxPlayersOptions(selected) {
+  return [2, 3, 4, 5, 6, 7, 8].map((value) =>
+    `<option value="${value}"${value === selected ? " selected" : ""}>${value} jogadores</option>`).join("");
+}
+
+function selectRoomFormatUI(format) {
+  $$(".format-option").forEach((el) => {
+    const active = el.dataset.format === format;
+    el.classList.toggle("selected", active);
+    el.setAttribute("aria-checked", active ? "true" : "false");
+  });
+  const max = $("#room-max-players");
+  if (max) {
+    max.disabled = format === "duel";
+    if (format === "duel") max.value = "2";
+    else if (max.value === "2") max.value = format === "cup" ? "4" : "8";
+  }
+  const note = $("#room-format-note");
+  if (note) {
+    note.textContent = format === "duel"
+      ? "Duelo 1v1: dois jogadores, cada um com o próprio roll, squad vs squad em melhor de 7 rounds."
+      : format === "cup"
+        ? "Torneio: o host inicia a chave quando pelo menos 2 squads estiverem prontos. Quem não draftou fica de fora."
+        : "Corrida: todos encaram os mesmos 7 squads. Ganha quem vencer mais confrontos (perfect e rounds desempatam).";
+  }
+}
+
+function openRoomCreateModal() {
+  if (!window.Rooms || !Rooms.configured()) {
+    openRoomSetupModal();
+    return;
+  }
+  const previous = Rooms.nickname();
+  openModal(`
+    <button class="modal-close" data-action="close-modal" aria-label="Fechar">✕</button>
+    <h3>Criar sala</h3>
+    <p class="modal-sub">Escolha o formato, coloque seu nome e mande o código pra galera. Sem cadastro.</p>
+    <label class="field-label" for="room-nickname">Seu nome na sala</label>
+    <input class="challenge-input room-nick-input" id="room-nickname" maxlength="18"
+      autocomplete="nickname" spellcheck="false" placeholder="Ex.: Biel" value="${esc(previous)}" />
+    <div class="format-picker" role="radiogroup" aria-label="Formato da sala">
+      ${formatOptionHTML("duel", "🤝", "Duelo 1v1", "Dois jogadores, cada um com o próprio roll. Squad vs squad em melhor de 7 rounds.", true)}
+      ${formatOptionHTML("race", "🏁", "Corrida no gauntlet", "Até 8 jogadores encaram os mesmos 7 confrontos. O ranking soma vitórias, perfects e rounds.", false)}
+      ${formatOptionHTML("cup", "🏆", "Torneio mata-mata", "Até 8 jogadores draftam e se enfrentam em chave eliminatória até sair um campeão.", false)}
+    </div>
+    <label class="field-label" for="room-max-players">Máximo de jogadores</label>
+    <select class="challenge-input room-max-select" id="room-max-players" disabled>${maxPlayersOptions(2)}</select>
+    <p class="modal-sub" id="room-format-note">Duelo 1v1: dois jogadores, cada um com o próprio roll, squad vs squad em melhor de 7 rounds.</p>
+    <div class="modal-actions">
+      <button class="btn btn-primary" data-action="room-create-submit">Criar sala</button>
+      <button class="btn btn-ghost" data-action="close-modal">Cancelar</button>
+    </div>
+  `);
+  selectRoomFormatUI("duel");
+}
+
+function createRoomFromModal() {
+  const selected = $(".format-option.selected");
+  const format = selected ? selected.dataset.format : "duel";
+  const nicknameInput = $("#room-nickname");
+  const maxInput = $("#room-max-players");
+  const nicknameValue = nicknameInput ? nicknameInput.value : "";
+  const maxPlayers = format === "duel" ? 2 : Number(maxInput ? maxInput.value : 8);
+  Rooms.rememberNickname(nicknameValue);
+  closeModal();
+  createRoomFlow({ format, nickname: nicknameValue, maxPlayers });
 }
 
 function openRoomSetupModal() {
@@ -487,10 +792,15 @@ function openRoomJoinModal() {
     openRoomSetupModal();
     return;
   }
+  const previous = Rooms.nickname();
   openModal(`
     <button class="modal-close" data-action="close-modal" aria-label="Fechar">✕</button>
     <h3>Entrar na sala</h3>
-    <p class="modal-sub">Digite o código de 6 caracteres que o host mandou.</p>
+    <p class="modal-sub">Digite o código de 6 caracteres que o host mandou. O formato da sala vem junto.</p>
+    <label class="field-label" for="room-join-nickname">Seu nome na sala</label>
+    <input class="challenge-input room-nick-input" id="room-join-nickname" maxlength="18"
+      autocomplete="nickname" spellcheck="false" placeholder="Ex.: Biel" value="${esc(previous)}" />
+    <label class="field-label" for="room-code-input">Código da sala</label>
     <input class="challenge-input room-code-input" id="room-code-input" maxlength="6" inputmode="text"
       autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABC123" />
     <div class="modal-actions">
@@ -515,13 +825,16 @@ function openRoomJoinModal() {
 
 function joinRoomFromModal() {
   const input = $("#room-code-input");
+  const nicknameInput = $("#room-join-nickname");
   const code = input ? input.value.trim().toUpperCase() : "";
   if (!/^[A-Z0-9]{6}$/.test(code)) {
     toast("Digite o código de 6 caracteres.");
     return;
   }
+  const nicknameValue = nicknameInput ? nicknameInput.value : "";
+  Rooms.rememberNickname(nicknameValue);
   closeModal();
-  joinRoomFlow(code);
+  joinRoomFlow(code, nicknameValue);
 }
 
 function copyRoomCode() {
@@ -743,7 +1056,7 @@ function renderHome() {
             <span class="mode-badge">PvP</span>
           </div>
           <h3>Salas por código</h3>
-          <p>Crie uma sala, mande o código e draftem ao vivo. Cada jogador recebe um roll aleatório, e o duelo é squad vs squad em melhor de 7 rounds.</p>
+          <p>Crie uma sala e escolha o formato: duelo 1v1, corrida no mesmo gauntlet ou torneio mata-mata. Cada jogador drafta o próprio 5x5 com roll aleatório.</p>
           <div class="mode-meta">
             <button class="mode-link" data-action="pvp-help">Sem cadastro · como funciona</button>
             ${savedRoom ? `<button class="mode-link" data-action="room-resume">↻ Continuar sala ${esc(savedRoom)}</button>` : ""}
@@ -900,21 +1213,40 @@ function renderDraft() {
   const full = filled.length === SQUAD_SIZE;
   const isDaily = state.roll.mode === "daily";
   const isRoom = Boolean(state.onlineRoom);
+  const isMulti = isMultiRoom();
   const isChallenge = Boolean(state.challenge) && !isRoom;
   const room = isRoom ? state.onlineRoom.room : null;
+  const roomFormatValue = isRoom ? roomFormat() : null;
   const roomSide = isRoom ? state.onlineRoom.side : null;
-  const roomOpponentPicks = isRoom
+  const roomOpponentPicks = isRoom && !isMulti
     ? state.onlineRoom.picks.filter((pick) => pick.side !== roomSide)
     : [];
-  const enemyTeam = isRoom ? roomEnemyTeam() : challengeTeam();
+  const enemyTeam = isRoom && !isMulti ? roomEnemyTeam() : (!isRoom ? challengeTeam() : null);
   const enemyTaken = new Set(isRoom
     ? []
     : enemyTeam ? enemyTeam.players.map((p) => p.id) : []);
-  const roomReady = isRoom && full && roomOpponentPicks.length === SQUAD_SIZE;
-  const roomLocked = roomReady;
-  const roomOpponentCount = roomOpponentPicks.length;
+  const roomReady = isMulti ? full : (isRoom && full && roomOpponentPicks.length === SQUAD_SIZE);
+  const roomLocked = isMulti
+    ? (roomFormatValue === "cup" && room && (room.status === "running" || Boolean(room.bracket)))
+    : roomReady;
+  const roomOpponentCount = isMulti ? Math.max(0, roomMembers().length - 1) : roomOpponentPicks.length;
   const roomCode = room ? room.code : "";
-  const roomWaiting = isRoom && room && !room.guest_token;
+  const roomWaiting = isRoom && !isMulti && room && !room.guest_token;
+  const roomMemberList = isMulti ? roomMembers() : [];
+  const roomReadyCount = isMulti ? roomReadyMembers().length : 0;
+  const roomPrimaryAction = isMulti ? "room-back" : "to-versus";
+  const roomPrimaryDisabled = isMulti ? false : !(full && (!isRoom || roomReady));
+  const roomPrimaryLabel = isMulti
+    ? (full ? "Squad pronto · voltar à sala" : "Voltar à sala")
+    : isRoom
+      ? roomReady
+        ? "Entrar no duelo →"
+        : full
+          ? "Aguardando o adversário..."
+          : "Complete o 5x5"
+      : isChallenge
+        ? "Ver o duelo →"
+        : "Entrar no servidor →";
   const activeSlot = clamp(state.activeSlot, 0, SQUAD_SIZE - 1);
   const activeEra = slotEra(activeSlot);
   const roster = activeEra ? Engine.playersOfEra(activeEra.id).slice().sort((a, b) => b.ovr - a.ovr) : [];
@@ -980,13 +1312,17 @@ function renderDraft() {
     <div class="wrap draft">
       <div class="draft-head">
         <div>
-          <span class="eyebrow"><span class="dot"></span>${isRoom ? `Sala ${esc(roomCode)} · ${roomSide === "host" ? "você criou" : "você entrou pelo código"}` : isChallenge ? "Desafio PvP · squad vs squad" : isDaily ? "Desafio diário · " + Engine.formatDate(state.roll.date) : "Modo livre · roll #" + state.roll.code}</span>
+          <span class="eyebrow"><span class="dot"></span>${isRoom ? `Sala ${esc(roomCode)} · ${isMulti ? roomFormatLabel(roomFormatValue) : roomSide === "host" ? "você criou" : "você entrou pelo código"}` : isChallenge ? "Desafio PvP · squad vs squad" : isDaily ? "Desafio diário · " + Engine.formatDate(state.roll.date) : "Modo livre · roll #" + state.roll.code}</span>
           <h2>Monte o 5x5</h2>
-          <p>${isRoom
-            ? `Cada jogador recebe um roll aleatório, com as próprias eras por vaga. Os dois draftam ao vivo e, quando ambos fecharem, o duelo é melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
-            : isChallenge
-              ? `Mesmo roll, mesmas eras por vaga. Monte seu squad e encare o squad desafiante em melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
-              : "O sorteio é vaga por vaga. Role a era da vaga ativa e escolha um player dela — depois vá para a próxima vaga."}</p>
+          <p>${isMulti
+            ? roomFormatValue === "cup"
+              ? `Cada jogador tem eras e picks próprios no mesmo cenário. Feche o 5x5 e volte à sala; o host inicia o chaveamento quando pelo menos 2 squads estiverem prontos.`
+              : `Cada jogador tem eras e picks próprios no mesmo cenário. Feche o 5x5 e volte à sala para encarar o gauntlet compartilhado — todo mundo enfrenta os mesmos 7 squads.`
+            : isRoom
+              ? `Cada jogador recebe um roll aleatório, com as próprias eras por vaga. Os dois draftam ao vivo e, quando ambos fecharem, o duelo é melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
+              : isChallenge
+                ? `Mesmo roll, mesmas eras por vaga. Monte seu squad e encare o squad desafiante em melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`
+                : "O sorteio é vaga por vaga. Role a era da vaga ativa e escolha um player dela — depois vá para a próxima vaga."}</p>
         </div>
         <div class="draft-head-actions">
           ${isRoom
@@ -1001,7 +1337,32 @@ function renderDraft() {
         </div>
       </div>
 
-      ${isRoom ? `
+      ${isMulti ? `
+        <div class="room-banner multi">
+          <div class="room-code-box">
+            <span class="rb-kicker">Código da sala</span>
+            <b>${esc(roomCode)}</b>
+            <button class="btn btn-ghost btn-sm" data-action="room-copy">Copiar</button>
+          </div>
+          <div class="room-status-box">
+            <span class="rb-kicker">${roomFormatLabel(roomFormatValue)} · ${roomMemberList.length}/${Rooms.maxPlayersOf(room)} jogadores</span>
+            <b>${roomLocked ? "Torneio em andamento" : full ? "Seu squad está pronto" : `Seu 5x5 ${filled.length}/${SQUAD_SIZE}`}</b>
+            <small>${roomLocked
+              ? "O chaveamento já foi gerado; seu squad está travado."
+              : full
+                ? "Volte à sala para jogar ou editar antes da largada."
+                : "Cada jogador drafta o próprio squad. O adversário não bloqueia seus players."}</small>
+          </div>
+          <div class="room-members-line">
+            ${roomMemberList.map((member) => `
+              <span class="room-member-chip${member.seat === myRoomSeat() ? " me" : ""}${memberPicksFull(member) ? " ready" : ""}" style="--hue:${hueOf(member.token || member.nickname)}">
+                <i>${esc(initialsOf(member.nickname))}</i>
+                <b>${esc(member.nickname)}</b>
+                <small>${memberPicksFull(member) ? "pronto" : `${memberPicks(member).filter(Boolean).length}/5`}</small>
+              </span>`).join("")}
+            <span class="room-members-count">${roomReadyCount} pronto${roomReadyCount === 1 ? "" : "s"}</span>
+          </div>
+        </div>` : isRoom ? `
         <div class="room-banner">
           <div class="room-code-box">
             <span class="rb-kicker">Código da sala</span>
@@ -1073,12 +1434,16 @@ function renderDraft() {
             <small>${!activeEra
               ? "Role a era desta vaga para poder escolher um player."
               : roomLocked
-                ? "Os dois squads estão completos. O duelo está liberado."
-                : isRoom && full
-                  ? "Seu squad está fechado. Aguardando o adversário terminar."
-                  : full
-                    ? "Squad fechado. Clique em outra vaga para trocar."
-                    : "Escolha um player no arquivo ao lado."}</small>
+                ? isMulti
+                  ? "O torneio já começou. Seu squad está travado."
+                  : "Os dois squads estão completos. O duelo está liberado."
+                : isMulti && full
+                  ? "Seu squad está pronto. Volte à sala para jogar ou editar."
+                  : isRoom && full
+                    ? "Seu squad está fechado. Aguardando o adversário terminar."
+                    : full
+                      ? "Squad fechado. Clique em outra vaga para trocar."
+                      : "Escolha um player no arquivo ao lado."}</small>
           </div>
 
           <div class="chem-head">
@@ -1091,31 +1456,265 @@ function renderDraft() {
             <div class="power-top"><span>Poder do squad</span><b>${power ? power.toFixed(1) : "—"}</b></div>
             <div class="power-meter"><i style="width:${powerPct}%"></i></div>
             <div class="power-hint">${full
-              ? isRoom
-                ? enemyTeam
-                  ? `Seu poder ${power ? power.toFixed(1) : "—"} contra ${enemyTeam.power.toFixed(1)} do squad adversário.`
-                  : "Seu squad está pronto. O adversário ainda está draftando."
-                : isChallenge
-                  ? `Seu poder ${power ? power.toFixed(1) : "—"} contra ${enemyTeam.power.toFixed(1)} do squad desafiante.`
-                  : "Poder = overall médio + química. O contra-squad usa a mesma conta."
+              ? isMulti
+                ? isCupAndRoomStarted()
+                  ? "Seu squad está travado no chaveamento do torneio."
+                  : "Seu squad está pronto. Volte à sala para entrar na disputa."
+                : isRoom
+                  ? enemyTeam
+                    ? `Seu poder ${power ? power.toFixed(1) : "—"} contra ${enemyTeam.power.toFixed(1)} do squad adversário.`
+                    : "Seu squad está pronto. O adversário ainda está draftando."
+                  : isChallenge
+                    ? `Seu poder ${power ? power.toFixed(1) : "—"} contra ${enemyTeam.power.toFixed(1)} do squad desafiante.`
+                    : "Poder = overall médio + química. O contra-squad usa a mesma conta."
               : "Complete as cinco vagas para calcular o poder."}</div>
           </div>
 
           <div class="squad-actions">
-            <button class="btn btn-primary" data-action="to-versus" ${full && (!isRoom || roomReady) ? "" : "disabled"}>${isRoom
-              ? roomReady
-                ? "Entrar no duelo →"
-                : full
-                  ? "Aguardando o adversário..."
-                  : "Complete o 5x5"
-              : isChallenge
-                ? "Ver o duelo →"
-                : "Entrar no servidor →"}</button>
+            <button class="btn btn-primary" data-action="${roomPrimaryAction}" ${roomPrimaryDisabled ? "disabled" : ""}>${roomPrimaryLabel}</button>
             <button class="btn btn-ghost btn-sm" data-action="clear-squad" ${filled.length && !roomLocked ? "" : "disabled"}>Limpar squad</button>
           </div>
         </aside>
       </div>
     </div>`;
+}
+
+/* ---------------- SALA MULTIJOGADOR ---------------- */
+
+function raceSortMembers(a, b) {
+  if (a.result && !b.result) return -1;
+  if (!a.result && b.result) return 1;
+  if (a.result && b.result) {
+    if (a.result.wins !== b.result.wins) return b.result.wins - a.result.wins;
+    const ap = a.result.perfect ? 1 : 0;
+    const bp = b.result.perfect ? 1 : 0;
+    if (ap !== bp) return bp - ap;
+    if (a.result.roundsWon !== b.result.roundsWon) return b.result.roundsWon - a.result.roundsWon;
+    if (a.result.roundsLost !== b.result.roundsLost) return a.result.roundsLost - b.result.roundsLost;
+  }
+  return a.seat - b.seat;
+}
+
+function roomMemberRowHTML(member, mySeat) {
+  const picks = memberPicks(member);
+  const count = picks.filter(Boolean).length;
+  const full = count === SQUAD_SIZE;
+  const result = member.result;
+  return `
+    <div class="room-member${member.seat === mySeat ? " me" : ""}${full ? " ready" : ""}">
+      <span class="rm-av" style="--hue:${hueOf(member.token || member.nickname)}">${esc(initialsOf(member.nickname))}</span>
+      <div class="rm-main">
+        <b>${esc(member.nickname)}${member.seat === mySeat ? " <em>você</em>" : ""}</b>
+        <small>${result
+          ? `${result.wins}V · ${result.roundsWon}-${result.roundsLost}`
+          : `${count}/${SQUAD_SIZE} picks`}</small>
+      </div>
+      ${member.seat === 0 ? '<span class="rm-tag host">host</span>' : ""}
+      <span class="rm-tag ${full ? "ok" : ""}">${result ? "jogou" : full ? "pronto" : `${count}/5`}</span>
+    </div>`;
+}
+
+function raceStandingRow(member, index, mySeat) {
+  const result = member.result;
+  return `
+    <tr class="${member.seat === mySeat ? "mvp" : ""}">
+      <td>${result ? index + 1 : "—"}</td>
+      <td>${esc(member.nickname)}${member.seat === mySeat ? '<span class="role-mini">você</span>' : ""}</td>
+      <td>${result ? `${result.wins}–${result.losses}` : "—"}</td>
+      <td>${result ? `${result.roundsWon}–${result.roundsLost}` : "—"}</td>
+      <td>${result && result.perfect ? "★" : "—"}</td>
+      <td>${result ? "jogou" : memberPicksFull(member) ? "pronto" : "draftando"}</td>
+    </tr>`;
+}
+
+function bracketSideHTML(match, member, slot) {
+  const won = match.winner != null && member && match.winner === member.seat;
+  const score = match.score && match.score !== "bye" ? String(match.score).split("-") : null;
+  return `
+    <div class="bm-side${won ? " winner" : ""}${!member ? " empty" : ""}">
+      <b>${member ? esc(member.nickname) : "—"}</b>
+      <span>${match.score === "bye" && won ? "bye" : score ? score[slot] || "" : ""}</span>
+    </div>`;
+}
+
+function bracketMatchHTML(match, members, mySeat) {
+  const a = members.find((member) => member.seat === match.a) || null;
+  const b = members.find((member) => member.seat === match.b) || null;
+  const mine = match.a === mySeat || match.b === mySeat;
+  const ready = match.a != null && match.b != null && match.winner == null;
+  return `
+    <div class="bracket-match${mine ? " mine" : ""}${ready ? " ready" : ""}" data-match-id="${match.id}">
+      ${bracketSideHTML(match, a, 0)}
+      ${bracketSideHTML(match, b, 1)}
+      ${ready && mine ? `<button class="btn btn-primary btn-xs" data-action="room-cup-play" data-match="${match.id}">Jogar</button>` : ""}
+      ${ready && !mine ? '<span class="bm-wait">aguardando</span>' : ""}
+    </div>`;
+}
+
+function bracketHTML(bracket, members, mySeat) {
+  return `
+    <div class="bracket-scroll">
+      <div class="bracket">
+        ${bracket.rounds.map((round) => `
+          <div class="bracket-round">
+            <div class="bracket-round-head">
+              <span>${esc(round.name)}</span>
+              <b>${round.matches.length} jogo${round.matches.length === 1 ? "" : "s"}</b>
+            </div>
+            <div class="bracket-matches">
+              ${round.matches.map((match) => bracketMatchHTML(match, members, mySeat)).join("")}
+            </div>
+          </div>`).join("")}
+      </div>
+    </div>`;
+}
+
+function renderRoom() {
+  const el = $("#screen-room");
+  const session = state.onlineRoom;
+  if (!el || !session || session.kind !== "multi") return;
+  const room = session.room;
+  const format = roomFormat();
+  const scenario = Engine.getScenario(room.scenario_id);
+  const members = roomMembers();
+  const me = myRoomMember();
+  const mySeat = myRoomSeat();
+  const myFull = filledCount() === SQUAD_SIZE;
+  const readyMembers = roomReadyMembers();
+  const bracket = room.bracket || null;
+  const champion = bracket ? bracket.champion : null;
+  const championMember = champion != null ? roomMemberBySeat(champion) : null;
+  const myMatch = format === "cup" && bracket ? roomCupMatch() : null;
+  const myResult = me ? me.result : null;
+  const maxPlayers = Rooms.maxPlayersOf(room);
+  const isHost = mySeat === 0;
+  const memberRows = members.map((member) => roomMemberRowHTML(member, mySeat)).join("");
+
+  let main = "";
+  if (format === "race") {
+    const enemies = roomRaceEnemies();
+    const ranking = members.slice().sort(raceSortMembers);
+    const played = ranking.filter((member) => member.result).length;
+    main = `
+      <section class="room-panel">
+        <div class="result-panel-head"><span>Sua campanha</span><b>${myResult ? "resultado salvo" : myFull ? "pronto pra largar" : "draftando"}</b></div>
+        <div class="room-race-main">
+          <div class="room-race-copy">
+            <h3>${myResult ? `${myResult.wins}–${myResult.losses} confrontos` : "O mesmo gauntlet pra todo mundo"}</h3>
+            <p>${myResult
+              ? `Sua melhor campanha: ${myResult.wins} confrontos vencidos, ${myResult.roundsWon}–${myResult.roundsLost} rounds${myResult.perfect ? " e um perfect 7–0" : ""}. Edite o squad e tente outra campanha; só a melhor fica no ranking.`
+              : myFull
+                ? "Seu squad está pronto. Encare os 7 squads compartilhados da sala e poste sua campanha."
+                : `Complete o 5x5 para liberar a corrida. Todo mundo enfrenta exatamente os mesmos ${CONFRONTATIONS} squads.`}</p>
+            <div class="room-race-actions">
+              <button class="btn btn-ghost" data-action="room-draft">${myFull ? "Editar meu squad" : "Draftar meu squad"}</button>
+              <button class="btn btn-primary" data-action="room-race-play" ${myFull ? "" : "disabled"}>${myResult ? "Jogar de novo" : "Jogar gauntlet"} →</button>
+            </div>
+          </div>
+          <div class="room-gauntlet-mini">
+            ${enemies.map((team, index) => `
+              <div class="rgm-row">
+                <span>C${String(index + 1).padStart(2, "0")}</span>
+                <b>${esc(team.name)}</b>
+                <small>${team.power.toFixed(1)}</small>
+              </div>`).join("")}
+          </div>
+        </div>
+      </section>
+      <section class="room-panel">
+        <div class="result-panel-head"><span>Classificação da sala</span><b>${played}/${members.length} campanhas</b></div>
+        <div class="table-scroll">
+          <table class="stats-table standings-table">
+            <thead><tr><th>#</th><th>Jogador</th><th>Campanha</th><th>Rounds</th><th>Perfect</th><th>Status</th></tr></thead>
+            <tbody>${ranking.map((member, index) => raceStandingRow(member, index, mySeat)).join("")}</tbody>
+          </table>
+        </div>
+      </section>`;
+  } else if (!bracket) {
+    main = `
+      <section class="room-panel">
+        <div class="result-panel-head"><span>Chaveamento</span><b>${readyMembers.length}/${members.length} prontos</b></div>
+        <div class="room-cup-wait">
+          <h3>${isHost ? "Pronto pra gerar a chave?" : "Aguardando o host iniciar"}</h3>
+          <p>${isHost
+            ? "A chave é gerada só com quem já fechou o 5x5. Quem não draftou fica de fora. Depois de gerar, os squads ficam travados."
+            : "O host gera a chave quando pelo menos 2 squads estiverem prontos. Complete o seu 5x5 para entrar."}</p>
+          <div class="room-cup-actions">
+            <button class="btn btn-ghost" data-action="room-draft">${myFull ? "Editar meu squad" : "Draftar meu squad"}</button>
+            ${isHost
+              ? `<button class="btn btn-primary" data-action="room-cup-start" ${readyMembers.length >= 2 ? "" : "disabled"}>Gerar chaveamento →</button>`
+              : `<span class="room-tag">${readyMembers.length} pronto${readyMembers.length === 1 ? "" : "s"}</span>`}
+          </div>
+        </div>
+      </section>`;
+  } else {
+    const opponent = myMatch ? roomMemberBySeat(myMatch.a === mySeat ? myMatch.b : myMatch.a) : null;
+    main = `
+      <section class="room-panel">
+        <div class="result-panel-head"><span>Chaveamento</span><b>${championMember ? "campeão definido" : "em andamento"}</b></div>
+        ${championMember ? `
+          <div class="room-champion">
+            <span class="rb-kicker">Campeão da sala</span>
+            <h3>${esc(championMember.nickname)}</h3>
+            <p>Levou o torneio da sala ${esc(room.code)}. Fim de linha.</p>
+          </div>` : ""}
+        ${bracketHTML(bracket, members, mySeat)}
+        ${myMatch ? `
+          <div class="room-match-cta">
+            <div>
+              <span class="rb-kicker">Sua partida</span>
+              <b>${esc(opponent ? opponent.nickname : "Adversário")} vs você</b>
+              <small>Squad vs squad · melhor de ${ROUNDS_PER_CONFRONTATION} rounds. Quem chegar a ${ROUNDS_TO_WIN} avança.</small>
+            </div>
+            <button class="btn btn-primary" data-action="room-cup-play" data-match="${myMatch.id}">Jogar partida →</button>
+          </div>` : championMember ? "" : `<p class="room-note">Aguardando as partidas da rodada.</p>`}
+      </section>`;
+  }
+
+  el.innerHTML = `
+    <div class="wrap room">
+      <div class="draft-head">
+        <div>
+          <span class="eyebrow"><span class="dot"></span>Sala ${esc(room.code)} · ${roomFormatLabel(format)}</span>
+          <h2>${format === "race" ? "Corrida no gauntlet" : "Torneio da sala"}</h2>
+          <p>${format === "race"
+            ? `Todo mundo drafta o próprio 5x5 e encara exatamente os mesmos ${CONFRONTATIONS} squads. O ranking soma confrontos vencidos; perfect e rounds desempatam.`
+            : `Cada jogador drafta o próprio 5x5. O host gera uma chave eliminatória e cada partida é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds.`}</p>
+        </div>
+        <div class="draft-head-actions">
+          <button class="btn btn-ghost btn-sm" data-action="room-copy">Copiar código</button>
+          <button class="btn btn-ghost btn-sm" data-action="room-leave">Sair da sala</button>
+          <button class="btn btn-ghost btn-sm" data-action="album">Álbum</button>
+        </div>
+      </div>
+
+      <div class="room-banner multi">
+        <div class="room-code-box">
+          <span class="rb-kicker">Código da sala</span>
+          <b>${esc(room.code)}</b>
+          <button class="btn btn-ghost btn-sm" data-action="room-copy">Copiar</button>
+        </div>
+        <div class="room-status-box">
+          <span class="rb-kicker">${roomFormatLabel(format)} · ${members.length}/${maxPlayers} jogadores</span>
+          <b>${format === "cup" && bracket ? (championMember ? "Torneio encerrado" : "Torneio em andamento") : myFull ? "Seu squad está pronto" : `Seu 5x5 ${filledCount()}/${SQUAD_SIZE}`}</b>
+          <small>${format === "cup" && bracket
+            ? "O chaveamento está travado. Jogue sua partida quando ela aparecer."
+            : myFull
+              ? "Volte ao draft se quiser editar antes de começar."
+              : "Complete as cinco vagas para entrar na disputa."}</small>
+        </div>
+      </div>
+
+      <div class="room-layout">
+        <aside class="room-members-panel">
+          <div class="result-panel-head"><span>Jogadores</span><b>${members.length}/${maxPlayers}</b></div>
+          <div class="room-member-list">${memberRows}</div>
+        </aside>
+        <div class="room-main">${main}</div>
+      </div>
+      <p class="room-scenario-note">▣ Cenário da sala: <b>${esc(scenario.name)}</b> · ${esc(scenario.mode)} · todos draftam e jogam nele.</p>
+    </div>`;
+  showScreen("room");
 }
 
 /* ---------------- VS ---------------- */
@@ -1164,6 +1763,10 @@ function gauntletCardHTML(team, index, myPower) {
 }
 
 function renderVs() {
+  if (state.onlineRoom && state.onlineRoom.kind === "multi") {
+    if (roomFormat() === "race") { renderRaceVs(); return; }
+    if (roomFormat() === "cup") { renderCupVs(); return; }
+  }
   if (state.onlineRoom) { renderDuelVs(); return; }
   if (state.challenge) { renderDuelVs(); return; }
   const el = $("#screen-vs");
@@ -1274,6 +1877,117 @@ function renderDuelVs() {
              <button class="btn btn-ghost btn-lg" data-action="back-draft">← Voltar à sala</button>`
           : `<button class="btn btn-ghost btn-lg" data-action="copy-challenge">🔗 Desafiar de volta</button>
              <button class="btn btn-ghost btn-lg" data-action="back-draft">← Voltar ao draft</button>`}
+      </div>
+    </div>`;
+  showScreen("vs");
+}
+
+function renderRaceVs() {
+  const el = $("#screen-vs");
+  if (!el || !state.roll || !state.onlineRoom) return;
+  const scenario = Engine.getScenario(state.roll.scenarioId);
+  const picked = pickedPlayers().filter(Boolean);
+  if (picked.length !== SQUAD_SIZE) { renderDraft(); showScreen("draft"); return; }
+  const myTeam = Engine.buildTeam(picked, scenario);
+  const enemies = state.enemyTeams && state.enemyTeams.length ? state.enemyTeams : roomRaceEnemies();
+  state.enemyTeams = enemies;
+  const myEras = [...new Set(state.slots.map((id) => Engine.getEra(id)).filter(Boolean))];
+  const room = state.onlineRoom.room;
+  const avgPower = enemies.reduce((sum, team) => sum + team.power, 0) / Math.max(1, enemies.length);
+  const hardest = enemies.slice().sort((a, b) => b.power - a.power)[0];
+  const hardestThreat = threatInfo(hardest.power - myTeam.power);
+
+  el.innerHTML = `
+    <div class="wrap vs gauntlet">
+      <div class="vs-header">
+        <span class="eyebrow"><span class="dot" style="background:var(--pink);box-shadow:0 0 12px var(--pink)"></span>Sala ${esc(room.code)} · corrida no gauntlet</span>
+        <h2>Mesmos squads.<br />Sua campanha.</h2>
+        <p>Todo mundo da sala encara exatamente estes ${CONFRONTATIONS} squads. Cada confronto é melhor de ${ROUNDS_PER_CONFRONTATION} rounds. Vença o máximo possível; perfect e rounds desempatam o ranking.</p>
+      </div>
+
+      <div class="gauntlet-top">
+        <article class="vs-team">
+          <div class="vs-team-head"><span>Sua squad</span><b>PODER ${myTeam.power.toFixed(1)}</b></div>
+          ${eraTagsHTML(myEras, "my")}
+          <div class="vs-team-list">${myTeam.players.map((p) => vsRowHTML(p, "my")).join("")}</div>
+        </article>
+
+        <div class="gauntlet-summary">
+          <div class="gs-row"><span>Seu poder</span><b>${myTeam.power.toFixed(1)}</b></div>
+          <div class="gs-row"><span>Média da fila</span><b>${avgPower.toFixed(1)}</b></div>
+          <div class="gs-row"><span>Mais forte</span><b>${esc(hardest.name)}</b></div>
+          <div class="gs-note gs-threat" style="--threat:${hardestThreat.color}">${hardestThreat.label} · ${hardest.power.toFixed(1)} de poder</div>
+          <div class="gs-note">Mesma fila para todos os jogadores da sala</div>
+          <div class="gs-note">${esc(scenario.name)} · ${esc(scenario.mode)}</div>
+        </div>
+      </div>
+
+      <div class="gauntlet-head"><span>A fila compartilhada</span><b>${CONFRONTATIONS} squads · iguais para todos</b></div>
+      <div class="gauntlet-list">
+        ${enemies.map((team, index) => gauntletCardHTML(team, index, myTeam.power)).join("")}
+      </div>
+
+      <div class="vs-actions">
+        <button class="btn btn-primary btn-lg" data-action="start-match">Iniciar minha corrida →</button>
+        <button class="btn btn-ghost btn-lg" data-action="room-back">← Voltar à sala</button>
+        <button class="btn btn-ghost btn-lg" data-action="room-copy">Copiar código</button>
+      </div>
+    </div>`;
+  showScreen("vs");
+}
+
+function renderCupVs() {
+  const el = $("#screen-vs");
+  const session = state.onlineRoom;
+  if (!el || !state.roll || !session) return;
+  const bracket = session.room.bracket;
+  const matchId = state.pendingCupMatchId;
+  const found = matchId ? Bracket.findMatch(bracket, matchId) : Bracket.myMatch(bracket, myRoomSeat());
+  const match = found ? found.match : null;
+  if (!match) { renderRoom(); showScreen("room"); return; }
+  const enemyTeam = roomCupOpponent(match);
+  const picked = pickedPlayers().filter(Boolean);
+  if (!enemyTeam || picked.length !== SQUAD_SIZE) { renderDraft(); showScreen("draft"); return; }
+  const scenario = Engine.getScenario(state.roll.scenarioId);
+  const myTeam = Engine.buildTeam(picked, scenario);
+  const myEras = [...new Set(state.slots.map((id) => Engine.getEra(id)).filter(Boolean))];
+  const enemyEras = [...new Set(enemyTeam.players.map((p) => p.eras[0]))]
+    .map((id) => Engine.getEra(id)).filter(Boolean);
+  const threat = threatInfo(enemyTeam.power - myTeam.power);
+
+  el.innerHTML = `
+    <div class="wrap vs duel">
+      <div class="vs-header">
+        <span class="eyebrow"><span class="dot" style="background:var(--pink);box-shadow:0 0 12px var(--pink)"></span>Sala ${esc(session.room.code)} · torneio · ${esc(found.round.name)}</span>
+        <h2>Partida do torneio.</h2>
+        <p>Squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. Quem chegar a ${ROUNDS_TO_WIN} rounds avança no chaveamento. O resultado é o mesmo nos dois navegadores.</p>
+      </div>
+
+      <div class="duel-top">
+        <article class="vs-team">
+          <div class="vs-team-head"><span>Sua squad</span><b>PODER ${myTeam.power.toFixed(1)}</b></div>
+          ${eraTagsHTML(myEras, "my")}
+          <div class="vs-team-list">${myTeam.players.map((p) => vsRowHTML(p, "my")).join("")}</div>
+        </article>
+
+        <div class="duel-mid">
+          <span class="duel-vs">VS</span>
+          <div class="gs-note gs-threat" style="--threat:${threat.color}">${threat.label}</div>
+          <div class="gs-note">${esc(scenario.name)} · ${esc(scenario.mode)}</div>
+          <div class="gs-note">${ROUNDS_TO_WIN} rounds levam</div>
+        </div>
+
+        <article class="vs-team enemy">
+          <div class="vs-team-head"><span>${esc(enemyTeam.name)}</span><b>PODER ${enemyTeam.power.toFixed(1)}</b></div>
+          ${eraTagsHTML(enemyEras, "enemy")}
+          <div class="vs-team-list">${enemyTeam.players.map((p) => vsRowHTML(p, "enemy", true)).join("")}</div>
+        </article>
+      </div>
+
+      <div class="vs-actions">
+        <button class="btn btn-primary btn-lg" data-action="start-match">Iniciar partida →</button>
+        <button class="btn btn-ghost btn-lg" data-action="room-back">← Voltar ao chaveamento</button>
+        <button class="btn btn-ghost btn-lg" data-action="room-copy">Copiar código</button>
       </div>
     </div>`;
   showScreen("vs");
@@ -1632,8 +2346,140 @@ async function playDuel(token) {
   finishMatch();
 }
 
+function playRaceFromRoom() {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || roomFormat() !== "race") return;
+  if (filledCount() !== SQUAD_SIZE) {
+    toast("Complete o 5x5 primeiro.");
+    return;
+  }
+  state.enemyTeams = roomRaceEnemies();
+  renderRaceVs();
+  sfx("click");
+}
+
+async function startCupBracket() {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || roomFormat() !== "cup" || !roomIsHost()) return;
+  if (session.room.bracket) return;
+  try {
+    const members = await Rooms.fetchMembers(session.room.id);
+    if (state.onlineRoom !== session) return;
+    session.members = members;
+    const ready = members.filter(memberPicksFull);
+    if (ready.length < 2) {
+      toast("Pelo menos 2 squads precisam estar prontos.");
+      return;
+    }
+    const seats = ready.map((member) => Number(member.seat)).sort((a, b) => a - b);
+    const bracket = Bracket.build(Number(session.room.seed), seats);
+    if (!bracket) {
+      toast("Não consegui gerar o chaveamento.");
+      return;
+    }
+    state.roomBusy = true;
+    const room = await Rooms.saveBracket(session.room.id, bracket, "running");
+    if (state.onlineRoom !== session) return;
+    if (room) session.room = room;
+    state.roomSignature = "";
+    renderRoom();
+    toast("Chaveamento gerado. Boa sorte.");
+    sfx("click");
+  } catch (err) {
+    toast(err.message || "Não consegui gerar o chaveamento.");
+  } finally {
+    if (state.onlineRoom === session) state.roomBusy = false;
+  }
+}
+
+function playCupFromRoom(matchId) {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || roomFormat() !== "cup") return;
+  const bracket = session.room.bracket;
+  if (!bracket) {
+    toast("O chaveamento ainda não foi gerado.");
+    return;
+  }
+  const found = Bracket.findMatch(bracket, matchId);
+  if (!found) return;
+  const match = found.match;
+  const mySeat = myRoomSeat();
+  if (match.a !== mySeat && match.b !== mySeat) {
+    toast("Essa partida não é sua.");
+    return;
+  }
+  if (match.a == null || match.b == null) {
+    toast("Essa partida ainda não tem os dois lados.");
+    return;
+  }
+  if (match.winner != null) {
+    toast("Essa partida já foi decidida.");
+    return;
+  }
+  if (filledCount() !== SQUAD_SIZE) {
+    toast("Complete o 5x5 primeiro.");
+    return;
+  }
+  state.pendingCupMatchId = matchId;
+  state.cupMatchId = matchId;
+  renderCupVs();
+  sfx("click");
+}
+
+function startRaceMatch() {
+  if (!state.roll || !state.onlineRoom) return;
+  const scenario = Engine.getScenario(state.roll.scenarioId);
+  const picked = state.picked.map((id) => Engine.getPlayer(id)).filter(Boolean);
+  if (picked.length !== SQUAD_SIZE) return;
+  const myTeam = Engine.buildTeam(picked, scenario);
+  const roomRoll = roomDuelRoll();
+  const enemies = Engine.buildEnemies(roomRoll, [], CONFRONTATIONS);
+  state.enemyTeams = enemies;
+  state.match = Engine.simulateMatch(myTeam, enemies, scenario, roomRoll);
+  state.matchContext = "race";
+  state.pendingCupMatchId = null;
+  state.cupMatchId = null;
+  state.roomResultPosted = false;
+  state.finished = false;
+  renderMatch();
+  setTimeout(() => { playMatch(); }, 500);
+}
+
+function startCupMatch() {
+  const session = state.onlineRoom;
+  if (!state.roll || !session) return;
+  const bracket = session.room.bracket;
+  if (!bracket) return;
+  const found = state.pendingCupMatchId
+    ? Bracket.findMatch(bracket, state.pendingCupMatchId)
+    : Bracket.myMatch(bracket, myRoomSeat());
+  const match = found ? found.match : null;
+  if (!match || match.winner != null) return;
+  const enemyTeam = roomCupOpponent(match);
+  const picked = state.picked.map((id) => Engine.getPlayer(id)).filter(Boolean);
+  if (!enemyTeam || picked.length !== SQUAD_SIZE) return;
+  const scenario = Engine.getScenario(state.roll.scenarioId);
+  const myTeam = Engine.buildTeam(picked, scenario);
+  const mySeat = myRoomSeat();
+  const oppSeat = match.a === mySeat ? match.b : match.a;
+  const duelSide = mySeat < oppSeat ? 0 : 1;
+  state.match = Engine.simulateDuel(myTeam, enemyTeam, scenario, roomDuelRoll(duelSide));
+  state.matchContext = "cup";
+  state.cupMatchId = match.id;
+  state.pendingCupMatchId = match.id;
+  state.roomResultPosted = false;
+  state.finished = false;
+  renderMatch();
+  setTimeout(() => { playMatch(); }, 500);
+}
+
 function startMatch() {
   if (!state.roll) return;
+  const session = state.onlineRoom;
+  if (session && session.kind === "multi") {
+    if (roomFormat() === "race") { startRaceMatch(); return; }
+    if (roomFormat() === "cup") { startCupMatch(); return; }
+  }
   const duelTeam = duelEnemyTeam();
   if (!state.challenge && !state.onlineRoom && !state.enemyTeams.length) return;
   if (state.onlineRoom && !duelTeam) return;
@@ -1641,9 +2487,14 @@ function startMatch() {
   const picked = state.picked.map((id) => Engine.getPlayer(id)).filter(Boolean);
   if (picked.length !== SQUAD_SIZE) return;
   const myTeam = Engine.buildTeam(picked, scenario);
+  const duelSide = session && session.kind === "duel" ? (session.side === "host" ? 0 : 1) : 0;
   state.match = duelTeam
-    ? Engine.simulateDuel(myTeam, duelTeam, scenario, roomDuelRoll())
+    ? Engine.simulateDuel(myTeam, duelTeam, scenario, roomDuelRoll(duelSide))
     : Engine.simulateMatch(myTeam, state.enemyTeams, scenario, state.roll);
+  state.matchContext = state.onlineRoom ? "room-duel" : state.challenge ? "challenge" : "solo";
+  state.pendingCupMatchId = null;
+  state.cupMatchId = null;
+  state.roomResultPosted = false;
   state.finished = false;
   renderMatch();
   setTimeout(() => { playMatch(); }, 500);
@@ -1706,9 +2557,15 @@ function finishMatch() {
     }
   }
 
+  const historyMode = state.matchContext === "race"
+    ? "race"
+    : state.matchContext === "cup"
+      ? "cup"
+      : isDuel ? "duel" : state.roll.mode;
+
   progress.history.unshift({
     date: Engine.todayKey(),
-    mode: isDuel ? "duel" : state.roll.mode,
+    mode: historyMode,
     eras: state.slots.slice(),
     scenario: state.roll.scenarioId,
     score: `${m.myWins}-${m.enemyWins}`,
@@ -1721,6 +2578,11 @@ function finishMatch() {
   saveProgress();
   updateTopbar();
 
+  if (state.onlineRoom && state.onlineRoom.kind === "multi") {
+    if (state.matchContext === "race") postRaceResult(m);
+    else if (state.matchContext === "cup") postCupResult(m);
+  }
+
   renderResult();
   showScreen("result");
   const celebrate = isDuel ? (m.perfect && win) : perfect;
@@ -1729,6 +2591,83 @@ function finishMatch() {
     spawnConfetti();
   }
   if (state.newUnlocks.length) setTimeout(() => sfx("unlock"), 600);
+}
+
+function raceResultBetter(next, prev) {
+  if (!prev) return true;
+  if (next.wins !== prev.wins) return next.wins > prev.wins;
+  if (Boolean(next.perfect) !== Boolean(prev.perfect)) return Boolean(next.perfect);
+  if (next.roundsWon !== prev.roundsWon) return next.roundsWon > prev.roundsWon;
+  if (next.roundsLost !== prev.roundsLost) return next.roundsLost < prev.roundsLost;
+  return false;
+}
+
+async function postRaceResult(m) {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || state.roomResultPosted) return;
+  state.roomResultPosted = true;
+  const previous = session.member ? session.member.result : null;
+  const candidate = {
+    wins: m.myWins,
+    losses: m.enemyWins,
+    roundsWon: m.roundWins,
+    roundsLost: m.roundLosses,
+    perfect: Boolean(m.perfect),
+    squad: m.myTeam.players.map((player) => player.id),
+    at: Date.now()
+  };
+  if (!raceResultBetter(candidate, previous)) {
+    state.roomResultPosted = false;
+    return;
+  }
+
+  try {
+    const updated = await Rooms.saveMemberResult(session.room.id, session.member.token, candidate);
+    if (state.onlineRoom !== session) return;
+    if (updated) {
+      session.member = { ...session.member, ...updated, picks: memberPicks(session.member) };
+      session.members = session.members.map((member) =>
+        member.token === updated.token ? { ...member, ...updated, picks: memberPicks(member) } : member);
+    }
+  } catch (err) {
+    state.roomResultPosted = false;
+    toast("Não consegui salvar sua campanha na sala.");
+  }
+}
+
+async function postCupResult(m) {
+  const session = state.onlineRoom;
+  if (!session || session.kind !== "multi" || state.roomResultPosted) return;
+  const matchId = state.cupMatchId;
+  if (!matchId) return;
+  state.roomResultPosted = true;
+  const mySeat = myRoomSeat();
+
+  try {
+    const latest = await Rooms.fetchRoom(session.room.code);
+    if (state.onlineRoom !== session) return;
+    const bracket = latest && latest.bracket ? latest.bracket : session.room.bracket;
+    const found = Bracket.findMatch(bracket, matchId);
+    if (!found) return;
+    const match = found.match;
+    if (match.winner != null) return;
+    if (mySeat !== match.a && mySeat !== match.b) return;
+
+    const winnerSeat = m.win ? mySeat : (mySeat === match.a ? match.b : match.a);
+    const score = mySeat === match.a
+      ? `${m.myWins}-${m.enemyWins}`
+      : `${m.enemyWins}-${m.myWins}`;
+    const updated = Bracket.applyResult(bracket, matchId, winnerSeat, score);
+    if (!updated) return;
+    const status = updated.champion != null ? "finished" : "running";
+    const room = await Rooms.saveBracket(session.room.id, updated, status);
+    if (state.onlineRoom === session && room) {
+      session.room = room;
+    }
+  } catch (err) {
+    state.roomResultPosted = false;
+    toast("Não consegui enviar o resultado do torneio.");
+  }
 }
 
 function findMatchPlayer(id) {
@@ -1808,6 +2747,8 @@ function renderResult() {
   const clutchPlayer = clutchKing && clutchKing.clutches > 0 ? findMatchPlayer(clutchKing.id) : null;
   const topEnemies = enemyStats.slice().sort((a, b) => b.rating - a.rating || b.kills - a.kills).slice(0, 5);
   const stateClass = m.perfect ? "perfect" : m.win ? "win" : "loss";
+  const isRaceRoom = Boolean(state.onlineRoom && state.onlineRoom.kind === "multi" && state.onlineRoom.format === "race");
+  const roomCode = state.onlineRoom ? state.onlineRoom.room.code : "";
   const title = m.perfect ? "Gauntlet perfeito" : m.win ? "Série vencida no late game" : "O server levou";
   const sub = m.perfect
     ? "Sete confrontos vencidos, com rounds de sobra. Ninguém passou."
@@ -1828,7 +2769,7 @@ function renderResult() {
 
   el.innerHTML = `
     <div class="wrap result">
-      <div class="result-kicker"><span class="eyebrow"><span class="dot"></span>${state.roll.mode === "daily" ? "Desafio diário" : "Modo livre"} · ${Engine.formatDate(Engine.todayKey())}</span></div>
+      <div class="result-kicker"><span class="eyebrow"><span class="dot"></span>${isRaceRoom ? `Corrida da sala ${esc(roomCode)}` : state.roll.mode === "daily" ? "Desafio diário" : "Modo livre"} · ${Engine.formatDate(Engine.todayKey())}</span></div>
       <div class="result-score ${stateClass}"><span>${m.myWins}</span><span class="dash">–</span><span>${m.enemyWins}</span></div>
       <h2 class="result-title">${title}</h2>
       <p class="result-sub">${sub}</p>
@@ -1867,9 +2808,13 @@ function renderResult() {
       </div>
 
       <div class="result-actions">
-        <button class="btn btn-primary" data-action="replay">Revanche com esse roll</button>
-        <button class="btn btn-ghost" data-action="copy-challenge">🔗 Desafiar amigo</button>
-        <button class="btn btn-ghost" data-action="roll" data-mode="free">Novo roll</button>
+        ${isRaceRoom
+          ? `<button class="btn btn-primary" data-action="room-back">Voltar à sala</button>
+             <button class="btn btn-ghost" data-action="room-draft">Trocar o squad</button>
+             <button class="btn btn-ghost" data-action="room-copy">Copiar código da sala</button>`
+          : `<button class="btn btn-primary" data-action="replay">Revanche com esse roll</button>
+             <button class="btn btn-ghost" data-action="copy-challenge">🔗 Desafiar amigo</button>
+             <button class="btn btn-ghost" data-action="roll" data-mode="free">Novo roll</button>`}
         <button class="btn btn-ghost" data-action="share">Compartilhar</button>
         <button class="btn btn-ghost" data-action="album">Ver álbum</button>
       </div>
@@ -1905,11 +2850,16 @@ function renderDuelResult() {
   const stateClass = m.perfect ? "perfect" : m.win ? "win" : "loss";
   const title = m.perfect ? "Duelo perfeito" : m.win ? "Duelo vencido" : "O duelo escapou";
   const isRoom = Boolean(state.onlineRoom);
-  const sub = m.perfect
-    ? "4–0. Sem dar um round pro squad adversário."
-    : m.win
-      ? `Série fechada em ${m.myWins}–${m.enemyWins}. Bora revanche?`
-      : `O squad adversário fechou em ${m.enemyWins}–${m.myWins}. Reorganiza e chama de volta.`;
+  const isCup = Boolean(state.onlineRoom && state.matchContext === "cup");
+  const sub = isCup
+    ? m.win
+      ? `Vitória por ${m.myWins}–${m.enemyWins}. Você avança no chaveamento da sala.`
+      : `${m.enemyWins}–${m.myWins} para o adversário. Você está fora do torneio.`
+    : m.perfect
+      ? "4–0. Sem dar um round pro squad adversário."
+      : m.win
+        ? `Série fechada em ${m.myWins}–${m.enemyWins}. Bora revanche?`
+        : `O squad adversário fechou em ${m.enemyWins}–${m.myWins}. Reorganiza e chama de volta.`;
 
   const newChips = m.myTeam.players.map((p) => {
     if (!state.newUnlocks.includes(p.id)) return "";
@@ -1918,7 +2868,7 @@ function renderDuelResult() {
 
   el.innerHTML = `
     <div class="wrap result">
-      <div class="result-kicker"><span class="eyebrow"><span class="dot"></span>Duelo PvP · ${Engine.formatDate(Engine.todayKey())}</span></div>
+      <div class="result-kicker"><span class="eyebrow"><span class="dot"></span>${isCup ? `Torneio da sala ${esc(state.onlineRoom.room.code)}` : isRoom ? "Duelo PvP" : "Duelo PvP"} · ${Engine.formatDate(Engine.todayKey())}</span></div>
       <div class="result-score ${stateClass}"><span>${m.myWins}</span><span class="dash">–</span><span>${m.enemyWins}</span></div>
       <h2 class="result-title">${title}</h2>
       <p class="result-sub">${sub}</p>
@@ -1956,12 +2906,15 @@ function renderDuelResult() {
       </div>
 
       <div class="result-actions">
-        ${isRoom
-          ? `<button class="btn btn-primary" data-action="back-draft">Voltar à sala</button>
+        ${isCup
+          ? `<button class="btn btn-primary" data-action="room-back">Voltar ao chaveamento</button>
              <button class="btn btn-ghost" data-action="room-copy">Copiar código da sala</button>`
-          : `<button class="btn btn-primary" data-action="replay">Revanche no mesmo roll</button>
-             <button class="btn btn-ghost" data-action="copy-challenge">🔗 Desafiar de volta</button>
-             <button class="btn btn-ghost" data-action="roll" data-mode="free">Novo roll</button>`}
+          : isRoom
+            ? `<button class="btn btn-primary" data-action="back-draft">Voltar à sala</button>
+               <button class="btn btn-ghost" data-action="room-copy">Copiar código da sala</button>`
+            : `<button class="btn btn-primary" data-action="replay">Revanche no mesmo roll</button>
+               <button class="btn btn-ghost" data-action="copy-challenge">🔗 Desafiar de volta</button>
+               <button class="btn btn-ghost" data-action="roll" data-mode="free">Novo roll</button>`}
         <button class="btn btn-ghost" data-action="share">Compartilhar</button>
         <button class="btn btn-ghost" data-action="album">Ver álbum</button>
       </div>
@@ -2268,8 +3221,8 @@ function renderHow() {
 
         <article class="how-card">
           <h3>Salas PvP por código</h3>
-          <p>Crie a sala antes do draft e mande o código. Cada jogador recebe um roll aleatório, com as próprias eras por vaga.</p>
-          <p style="margin-top:8px">O draft é sincronizado ao vivo. Os squads podem até repetir players entre si. Quando os dois 5x5 fecham, o duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds: quem chegar a ${ROUNDS_TO_WIN} leva.</p>
+          <p>Escolha o formato na criação: <b>duelo 1v1</b>, <b>corrida no mesmo gauntlet</b> ou <b>torneio mata-mata</b> (2 a 8 jogadores). Cada jogador recebe um roll aleatório, com as próprias eras por vaga, e drafta no mesmo cenário.</p>
+          <p style="margin-top:8px">No duelo, os dois 5x5 se enfrentam em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. Na corrida, todos encaram os mesmos ${CONFRONTATIONS} squads e o ranking soma vitórias, perfects e rounds. No torneio, o host gera uma chave com byes quando necessário até sair o campeão.</p>
           <p style="margin-top:8px">As salas usam um projeto Supabase gratuito. Sem configurar, o jogo solo e o desafio por link seguem normais.</p>
         </article>
       </div>
@@ -2278,7 +3231,7 @@ function renderHow() {
         <h3>Perguntas rápidas</h3>
         <div class="faq">
           <details><summary>Como conta o placar?</summary><p>São 7 confrontos em melhor de 7 rounds. O placar grande conta confrontos vencidos; cada round aparece no feed e no resultado. Perfect é vencer os 7 confrontos.</p></details>
-          <details><summary>Como funcionam as salas por código?</summary><p>Quem cria a sala manda o código de 6 caracteres. Cada jogador recebe um roll aleatório, com as próprias eras por vaga, e drafta ao vivo no mesmo cenário. O duelo é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. As salas usam um projeto Supabase gratuito configurado em <code>js/config.js</code>.</p></details>
+          <details><summary>Como funcionam as salas por código?</summary><p>Quem cria a sala escolhe o formato e manda o código de 6 caracteres. Cada jogador recebe um roll aleatório, com as próprias eras por vaga, e drafta ao vivo no mesmo cenário. No duelo, é squad vs squad em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. Na corrida, todos enfrentam os mesmos ${CONFRONTATIONS} squads e o ranking soma vitórias, perfects e rounds. No torneio, a chave é eliminatória, com byes quando o número de jogadores não é potência de 2. As salas usam um projeto Supabase gratuito configurado em <code>js/config.js</code>.</p></details>
           <details><summary>Como funciona o PvP por link?</summary><p>Quem cria o desafio monta o squad e gera um link com o roll + o squad dele. Quem recebe abre o link, joga o mesmo sorteio e duela em melhor de ${ROUNDS_PER_CONFRONTATION} rounds. O resultado fica no navegador de cada um.</p></details>
           <details><summary>Preciso criar conta?</summary><p>Não. O progresso fica no localStorage do seu navegador. Trocou de navegador ou limpou cache, começa do zero.</p></details>
           <details><summary>Posso usar players de outra era?</summary><p>Não. Cada vaga sorteia uma era e só mostra o arquivo dela. A graça é montar com quem realmente estava lá.</p></details>
@@ -2333,8 +3286,31 @@ async function clearSlot(index) {
   if (!state.roll) return;
   if (index < 0 || index >= state.picked.length) return;
   const session = state.onlineRoom;
-  if (session && roomBothFull()) {
+  if (session && session.kind === "duel" && roomBothFull()) {
     toast("Os dois squads estão completos. Volte ao duelo.");
+    return;
+  }
+  if (session && session.kind === "multi") {
+    if (isCupAndRoomStarted()) {
+      toast("O torneio já começou. Seu squad está travado.");
+      return;
+    }
+    state.roomBusy = true;
+    state.picked[index] = null;
+    state.activeSlot = index;
+    state.enemyTeams = [];
+    sfx("click");
+    renderDraft();
+    try {
+      await Rooms.saveMemberPicks(session.room.id, session.member.token, state.picked);
+    } catch (err) {
+      toast(err.message || "Não consegui remover o pick.");
+    } finally {
+      if (state.onlineRoom === session) {
+        state.roomBusy = false;
+        await syncRoomState({ force: true });
+      }
+    }
     return;
   }
   if (session) {
@@ -2365,6 +3341,29 @@ async function clearSlot(index) {
 
 async function clearSquad() {
   const session = state.onlineRoom;
+  if (session && session.kind === "multi") {
+    if (isCupAndRoomStarted()) {
+      toast("O torneio já começou. Seu squad está travado.");
+      return;
+    }
+    state.roomBusy = true;
+    state.picked = Array(SQUAD_SIZE).fill(null);
+    state.activeSlot = 0;
+    state.enemyTeams = [];
+    renderDraft();
+    sfx("click");
+    try {
+      await Rooms.saveMemberPicks(session.room.id, session.member.token, state.picked);
+    } catch (err) {
+      toast(err.message || "Não consegui limpar o squad.");
+    } finally {
+      if (state.onlineRoom === session) {
+        state.roomBusy = false;
+        await syncRoomState({ force: true });
+      }
+    }
+    return;
+  }
   if (session) {
     if (roomBothFull()) {
       toast("Os dois squads estão completos. Volte ao duelo.");
@@ -2402,12 +3401,15 @@ async function pickForActive(playerId) {
   const active = clamp(state.activeSlot, 0, SQUAD_SIZE - 1);
   const session = state.onlineRoom;
 
-  if (session) {
-    if (roomBothFull()) {
-      toast("Os dois squads estão completos. Volte ao duelo.");
-      return;
-    }
-  } else if (state.challenge && state.challenge.enemyTeam.players.some((p) => p.id === playerId)) {
+  if (session && session.kind === "duel" && roomBothFull()) {
+    toast("Os dois squads estão completos. Volte ao duelo.");
+    return;
+  }
+  if (session && session.kind === "multi" && isCupAndRoomStarted()) {
+    toast("O torneio já começou. Seu squad está travado.");
+    return;
+  }
+  if (!session && state.challenge && state.challenge.enemyTeam.players.some((p) => p.id === playerId)) {
     toast(`${player.nick} já está no squad desafiante. Escolha outro.`);
     return;
   }
@@ -2437,8 +3439,13 @@ async function pickForActive(playerId) {
 
   state.roomBusy = true;
   try {
-    if (isSame) await Rooms.releasePick(session.room.id, session.side, active);
-    else await Rooms.setPick(session.room.id, session.side, active, playerId);
+    if (session.kind === "multi") {
+      await Rooms.saveMemberPicks(session.room.id, session.member.token, state.picked);
+    } else if (isSame) {
+      await Rooms.releasePick(session.room.id, session.side, active);
+    } else {
+      await Rooms.setPick(session.room.id, session.side, active, playerId);
+    }
   } catch (err) {
     toast(err.message || "Não consegui salvar o pick.");
   } finally {
@@ -2463,6 +3470,16 @@ function skipMatch() {
 
 function replay() {
   if (!state.roll) return;
+  if (isMultiRoom()) {
+    state.match = null;
+    state.finished = false;
+    state.running = false;
+    state.newUnlocks = [];
+    state.pendingCupMatchId = null;
+    state.cupMatchId = null;
+    renderRoom();
+    return;
+  }
   if (state.onlineRoom) {
     state.match = null;
     state.finished = false;
@@ -2523,7 +3540,14 @@ document.addEventListener("click", (event) => {
       sfx("click");
       break;
     case "room-create":
-      createRoomFlow();
+      openRoomCreateModal();
+      break;
+    case "room-format":
+      selectRoomFormatUI(el.dataset.format || "duel");
+      sfx("click");
+      break;
+    case "room-create-submit":
+      createRoomFromModal();
       break;
     case "room-join":
       openRoomJoinModal();
@@ -2540,6 +3564,28 @@ document.addEventListener("click", (event) => {
     case "room-leave":
       leaveRoom({ goHome: true });
       sfx("click");
+      break;
+    case "room-back":
+      if (isMultiRoom()) {
+        renderRoom();
+        sfx("click");
+      }
+      break;
+    case "room-draft":
+      if (isMultiRoom()) {
+        renderDraft();
+        showScreen("draft");
+        sfx("click");
+      }
+      break;
+    case "room-race-play":
+      playRaceFromRoom();
+      break;
+    case "room-cup-start":
+      startCupBracket();
+      break;
+    case "room-cup-play":
+      playCupFromRoom(el.dataset.match);
       break;
     case "album":
       renderAlbum();
@@ -2580,8 +3626,13 @@ document.addEventListener("click", (event) => {
       if (filledCount() === SQUAD_SIZE) { renderVs(); sfx("click"); }
       break;
     case "back-draft":
-      renderDraft();
-      showScreen("draft");
+      if (isMultiRoom()) {
+        renderRoom();
+        sfx("click");
+      } else {
+        renderDraft();
+        showScreen("draft");
+      }
       break;
     case "start-match":
       sfx("click");
@@ -2615,12 +3666,12 @@ document.addEventListener("click", (event) => {
       openModal(`
         <button class="modal-close" data-action="close-modal" aria-label="Fechar">✕</button>
         <h3>Salas PvP por código</h3>
-        <p class="modal-sub">Squad vs squad, melhor de ${ROUNDS_PER_CONFRONTATION} rounds, direto no navegador. Sem cadastro.</p>
+        <p class="modal-sub">Três formatos, cada jogador com o próprio roll e o próprio 5x5. Sem cadastro.</p>
         <ol class="challenge-steps">
-          <li><b>Crie a sala</b> antes do draft e mande o código de 6 caracteres pro amigo.</li>
-          <li>Ele entra em <b>Entrar com código</b> e recebe o próprio roll aleatório, com as eras dele por vaga.</li>
-          <li>Os dois draftam ao vivo, cada um com as próprias eras. Pode repetir players entre os squads.</li>
-          <li>Quando os dois squads fecham, qualquer um inicia o duelo. Quem chegar a ${ROUNDS_TO_WIN} rounds leva.</li>
+          <li><b>Duelo 1v1:</b> dois jogadores, melhor de ${ROUNDS_PER_CONFRONTATION} rounds, squad vs squad.</li>
+          <li><b>Corrida no gauntlet:</b> até 8 jogadores encaram exatamente os mesmos ${CONFRONTATIONS} squads. O ranking soma vitórias; perfect e rounds desempatam.</li>
+          <li><b>Torneio mata-mata:</b> até 8 jogadores draftam e entram numa chave eliminatória com byes quando necessário, até sair o campeão.</li>
+          <li><b>Como entrar:</b> o host cria a sala e manda o código de 6 caracteres. Cada um coloca o apelido, recebe o próprio roll e drafta no mesmo cenário.</li>
         </ol>
         <p class="modal-sub">As salas usam um projeto Supabase gratuito configurado em <b>js/config.js</b>. O jogo solo e o desafio por link continuam funcionando sem ele.</p>
         <div class="modal-actions">
@@ -2667,6 +3718,10 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // Atalhos de debug no console (não afetam o jogo).
-window.__3x0 = { Engine, state, progress, finishMatch, createChallengeUrl, readChallengeFromUrl, startChallenge };
+window.__3x0 = {
+  Engine, Bracket, Rooms, state, progress, finishMatch,
+  createChallengeUrl, readChallengeFromUrl, startChallenge,
+  syncRoomState, renderRoom, renderDraft, startCupBracket, startMatch, skipMatch
+};
 
 init();

@@ -4,7 +4,7 @@ Jogo de draft 5x5 inspirado no 7a0, feito para a história da **PPG**.
 Role os dados: o sorteio é **vaga por vaga** — cada uma das **5 vagas revela a própria era** e você escolhe um player dela.
 O gauntlet também é sorteado (era + player em cada vaga): são **7 confrontos**, cada um contra um squad diferente e em **melhor de 7 rounds**.
 Vencer os 7 confrontos é **perfect (7–0)** e deixa os stickers dourados no álbum.
-Também dá para criar uma **sala por código**: cada jogador recebe um roll aleatório próprio e o duelo é squad vs squad em melhor de 7 rounds. O jogo solo e o desafio por link continuam funcionando sem servidor.
+Também dá para criar uma **sala por código** com três formatos: **duelo 1v1**, **corrida no mesmo gauntlet** e **torneio mata-mata**. Cada jogador recebe um roll aleatório próprio e drafta o próprio 5x5. O jogo solo e o desafio por link continuam funcionando sem servidor.
 
 O arquivo já vem com as cinco eras da PPG: **REAL PPG**, **PPG CLEAN**, **PPG PRIME**,
 **PPG É OQ TA TENDO...** e **PPG FUDEU** — 52 players no total.
@@ -146,13 +146,17 @@ O **desafio diário** usa uma seed baseada na data: todo mundo recebe o mesmo so
 
 ### Salas PvP por código (Supabase)
 
-O PvP principal é **squad vs squad direto**, em melhor de 7 rounds, sem os 7 confrontos do gauntlet. A sala é criada **antes do draft**:
+As salas têm **três formatos** e são criadas **antes do draft**. Em todos eles cada jogador recebe o próprio roll de eras por vaga, drafta o próprio 5x5 e o cenário é único da sala:
 
-1. Clique em **Criar sala**. O jogo gera um código de 6 caracteres e o seu roll.
-2. Mande o código. O amigo entra em **Entrar com código** e recebe o próprio roll aleatório.
-3. Os dois draftam ao vivo, cada um com as próprias eras por vaga. Os squads podem repetir players entre si.
-4. O cenário é único da sala: os dois duelam nas mesmas condições. Quando os dois 5x5 fecham, qualquer um inicia o duelo. Quem chegar a 4 rounds vence.
-5. No fim, dá para voltar à sala e jogar de novo com os mesmos squads.
+1. **Duelo 1v1** — dois jogadores, squad vs squad em melhor de 7 rounds. Pode repetir players entre os squads.
+2. **Corrida no gauntlet** — até 8 jogadores. Todos enfrentam exatamente os mesmos 7 squads da sala. O ranking soma confrontos vencidos; perfect (7–0) e rounds desempatam. Cada um pode editar o squad e tentar outra campanha — só a melhor fica gravada.
+3. **Torneio mata-mata** — de 2 a 8 jogadores. O host gera uma chave eliminatória quando pelo menos 2 squads estão prontos; byes são distribuídos automaticamente quando o número não é potência de 2. Cada partida é um duelo em melhor de 7 rounds, e o chaveamento avança até o campeão. Quem não draftou antes da largada fica de fora.
+
+Como entrar:
+
+1. Clique em **Criar sala**, escolha o formato, o apelido e o máximo de jogadores. O jogo gera um código de 6 caracteres.
+2. Mande o código. Cada amigo entra em **Entrar com código**, coloca o apelido e recebe o próprio roll.
+3. Draftem no mesmo cenário. No duelo, quando os dois 5x5 fecham, qualquer um inicia. Na corrida, cada um joga a própria campanha. No torneio, o host gera a chave e cada partida aparece para os dois lados.
 
 Sem o Supabase configurado, os botões de sala mostram o passo a passo. O **desafio por link** antigo continua disponível para partidas assíncronas:
 
@@ -170,7 +174,7 @@ O link funciona em qualquer hospedagem estática (GitHub Pages, Netlify etc.). A
 As salas precisam de um projeto Supabase gratuito. O site continua estático: ele fala com o Supabase direto pelo navegador.
 
 1. Crie um projeto em **supabase.com**.
-2. Abra o **SQL Editor** e rode o arquivo **`supabase/schema.sql`**. Ele cria `contra_rooms` e `contra_room_picks` com RLS para a chave anon.
+2. Abra o **SQL Editor** e rode o arquivo **`supabase/schema.sql`**. Ele cria `contra_rooms`, `contra_room_picks` e `contra_room_members` com RLS para a chave anon.
 3. Em **Project Settings → API**, copie a **Project URL** e a chave **anon public**.
 4. Cole as duas em **`js/config.js`**:
 
@@ -181,7 +185,7 @@ window.CONTRA_CONFIG = {
 };
 ```
 
-5. Recarregue o site. O código da sala é a chave: quem tem o código entra, e o navegador guarda um token local para reconhecer host e guest.
+5. Recarregue o site. O código da sala é a chave: quem tem o código entra, e o navegador guarda um token local para reconhecer o jogador em cada formato.
 
 O `js/config.js` deste projeto já está preenchido com o projeto Supabase **3x0-contra-squad** (região `us-east-2`). As tabelas e políticas foram criadas pelo `supabase/schema.sql`. Para um amigo entrar de outro computador, o site precisa estar publicado em uma hospedagem estática (GitHub Pages, Netlify, Vercel etc.) — `localhost` só funciona na mesma máquina.
 
@@ -208,6 +212,7 @@ contra-squad/
 │  ├─ config.js    ← URL + chave anon do Supabase (opcional, salas PvP)
 │  ├─ data.js      ← personalização (comunidade, players, eras, duplas)
 │  ├─ engine.js    ← sorteio, química, simulação
+│  ├─ bracket.js   ← chaveamento determinístico do torneio
 │  ├─ rooms.js     ← salas por código (Supabase REST)
 │  └─ app.js       ← telas, álbum, sons, localStorage
 ├─ supabase/
