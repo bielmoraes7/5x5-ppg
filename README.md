@@ -11,6 +11,8 @@ O arquivo já vem com as cinco eras da PPG: **REAL PPG**, **PPG CLEAN**, **PPG P
 
 Site estático: HTML + CSS + JavaScript puro. As salas PvP usam um projeto **Supabase** gratuito (opcional). Sem build e sem login.
 
+**Jogue online:** https://bielmoraes7.github.io/5x5-ppg/
+
 ---
 
 ## Como rodar no VS Code
